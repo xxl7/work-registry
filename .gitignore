@@ -19,3 +19,5 @@ docs/
 .env.*
 !.env.example
 .env
+*.recovery.lock
+*.recovery.lock
