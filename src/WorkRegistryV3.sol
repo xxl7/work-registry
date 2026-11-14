@@ -298,21 +298,22 @@ contract WorkRegistryV3 is Ownable, ReentrancyGuard {
             d.status = DisputeStatus.RESOLVED_AUTHOR;
             w.status = WorkStatusV3.APPROVED;
             _slashHalf(w.validatorOf);
+            if (w.escrow > 0) _releaseEscrow(d.workId);
             _sendEth(w.author, winnerHalf);
             _sendEth(owner(), protocolHalf);
-            if (w.escrow > 0) _releaseEscrow(d.workId);
+            
         } else {
             d.status = DisputeStatus.RESOLVED_VALIDATOR;
             w.status = WorkStatusV3.REJECTED;
             _slashHalf(w.author);
-            _sendEth(p.owner, winnerHalf);
-            _sendEth(owner(), protocolHalf);
             uint256 amount = w.escrow;
             if (amount > 0) {
                 w.escrow = 0;
                 if (!workToken.transfer(owner(), amount)) revert TransferFailed();
                 emit TreasuryPaid(d.workId, amount);
             }
+            _sendEth(p.owner, winnerHalf);
+            _sendEth(owner(), protocolHalf);
         }
         emit DisputeResolved(disputeId, d.status, d.votesForAuthor, d.votesForValidator);
     }

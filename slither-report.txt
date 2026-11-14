@@ -1,0 +1,86 @@
+'forge clean' running (wd: C:\Users\Gringo\Desktop\work-registry-v2)
+'forge config --json' running
+'forge build --build-info --deny never --skip ./test/** ./script/** --force' running (wd: C:\Users\Gringo\Desktop\work-registry-v2)
+INFO:Detectors:
+Detector: arbitrary-send-eth
+WorkRegistryV3._sendEth(address,uint256) (src/WorkRegistryV3.sol#365-370) sends eth to arbitrary user
+	Dangerous calls:
+	- (ok,None) = to.call{value: amount}() (src/WorkRegistryV3.sol#368-369)
+Reference: https://github.com/crytic/slither/wiki/Detector-Documentation#functions-that-send-ether-to-arbitrary-destinations
+INFO:Detectors:
+Detector: reentrancy-benign
+Reentrancy in WorkRegistryV3._mintToEscrow(uint256,uint256) (src/WorkRegistryV3.sol#328-336):
+	External calls:
+	- workToken.mint(address(this),amount) (src/WorkRegistryV3.sol#330-336)
+	State variables written after the call(s):
+	- mintFailed[workId] = true (src/WorkRegistryV3.sol#334)
+Reentrancy in WorkRegistryV3.validateWork(uint256,uint8,uint8,bool) (src/WorkRegistryV3.sol#175-205):
+	External calls:
+	- _mintToEscrow(workId,p.reward) (src/WorkRegistryV3.sol#199-200)
+		- workToken.mint(address(this),amount) (src/WorkRegistryV3.sol#330-336)
+	State variables written after the call(s):
+	- rep[w.author] += REP_AUTHOR_OK (src/WorkRegistryV3.sol#200-201)
+	- rep[msg.sender] += REP_VALIDATOR_OK (src/WorkRegistryV3.sol#201)
+Reference: https://github.com/crytic/slither/wiki/Detector-Documentation#reentrancy-vulnerabilities-3
+INFO:Detectors:
+Detector: timestamp
+WorkRegistryV2.changeMode(uint256,WorkRegistryV2.ValidationMode) (src/WorkRegistryV2.sol#181-190) uses timestamp for comparisons
+	Dangerous comparisons:
+	- block.timestamp < p.modeChangeUnlock (src/WorkRegistryV2.sol#188-189)
+WorkRegistryV3.finalizeWork(uint256) (src/WorkRegistryV3.sol#210-217) uses timestamp for comparisons
+	Dangerous comparisons:
+	- block.timestamp <= workDisputeWindowEnd[workId] (src/WorkRegistryV3.sol#215-216)
+WorkRegistryV3.openDispute(uint256,string) (src/WorkRegistryV3.sol#220-247) uses timestamp for comparisons
+	Dangerous comparisons:
+	- block.timestamp > workDisputeWindowEnd[workId] (src/WorkRegistryV3.sol#230-232)
+WorkRegistryV3.voteOnDispute(uint256,bool) (src/WorkRegistryV3.sol#247-267) uses timestamp for comparisons
+	Dangerous comparisons:
+	- block.timestamp > d.deadline (src/WorkRegistryV3.sol#253)
+WorkRegistryV3.resolveDispute(uint256) (src/WorkRegistryV3.sol#268-312) uses timestamp for comparisons
+	Dangerous comparisons:
+	- block.timestamp <= d.deadline (src/WorkRegistryV3.sol#272-273)
+Reference: https://github.com/crytic/slither/wiki/Detector-Documentation#block-timestamp
+INFO:Detectors:
+Detector: cyclomatic-complexity
+WorkRegistryV2.validateWork(uint256,uint8,uint8,bool) (src/WorkRegistryV2.sol#213-285) has a high cyclomatic complexity (18).
+Reference: https://github.com/crytic/slither/wiki/Detector-Documentation#cyclomatic-complexity
+INFO:Detectors:
+Detector: low-level-calls
+Low level call in WorkRegistryV2.slashValidator(address,uint256,uint256) (src/WorkRegistryV2.sol#124-143):
+	- (ok,None) = address(treasury).call{value: _ethSlash}() (src/WorkRegistryV2.sol#141-142)
+Low level call in WorkRegistryV2.validateWork(uint256,uint8,uint8,bool) (src/WorkRegistryV2.sol#213-285):
+	- (ok,None) = address(w.author).call{value: dep}() (src/WorkRegistryV2.sol#270-271)
+	- (ok_scope_0,None) = address(treasury).call{value: dep}() (src/WorkRegistryV2.sol#282)
+Low level call in WorkRegistryV3._sendEth(address,uint256) (src/WorkRegistryV3.sol#365-370):
+	- (ok,None) = to.call{value: amount}() (src/WorkRegistryV3.sol#368-369)
+Reference: https://github.com/crytic/slither/wiki/Detector-Documentation#low-level-calls
+INFO:Detectors:
+Detector: naming-convention
+Parameter WorkRegistryV2.setToken(address)._token (src/WorkRegistryV2.sol#92) is not in mixedCase
+Parameter WorkRegistryV2.setTreasury(address)._treasury (src/WorkRegistryV2.sol#98) is not in mixedCase
+Parameter WorkRegistryV2.setDepositAmount(uint256)._amount (src/WorkRegistryV2.sol#104) is not in mixedCase
+Parameter WorkRegistryV2.setRewardPerWork(uint256)._amount (src/WorkRegistryV2.sol#109) is not in mixedCase
+Parameter WorkRegistryV2.grantRep(address,uint256)._account (src/WorkRegistryV2.sol#121) is not in mixedCase
+Parameter WorkRegistryV2.grantRep(address,uint256)._amount (src/WorkRegistryV2.sol#121) is not in mixedCase
+Parameter WorkRegistryV2.slashValidator(address,uint256,uint256)._validator (src/WorkRegistryV2.sol#124-125) is not in mixedCase
+Parameter WorkRegistryV2.slashValidator(address,uint256,uint256)._repSlash (src/WorkRegistryV2.sol#126-127) is not in mixedCase
+Parameter WorkRegistryV2.slashValidator(address,uint256,uint256)._ethSlash (src/WorkRegistryV2.sol#127) is not in mixedCase
+Parameter WorkRegistryV2.registerProject(string,string,WorkRegistryV2.ValidationMode,uint16)._name (src/WorkRegistryV2.sol#145) is not in mixedCase
+Parameter WorkRegistryV2.registerProject(string,string,WorkRegistryV2.ValidationMode,uint16)._metadataURI (src/WorkRegistryV2.sol#145-147) is not in mixedCase
+Parameter WorkRegistryV2.registerProject(string,string,WorkRegistryV2.ValidationMode,uint16)._mode (src/WorkRegistryV2.sol#149) is not in mixedCase
+Parameter WorkRegistryV2.registerProject(string,string,WorkRegistryV2.ValidationMode,uint16)._feeBps (src/WorkRegistryV2.sol#149-150) is not in mixedCase
+Parameter WorkRegistryV2.addValidator(uint256,address)._projectId (src/WorkRegistryV2.sol#164-165) is not in mixedCase
+Parameter WorkRegistryV2.addValidator(uint256,address)._validator (src/WorkRegistryV2.sol#165) is not in mixedCase
+Parameter WorkRegistryV2.removeValidator(uint256,address)._projectId (src/WorkRegistryV2.sol#174) is not in mixedCase
+Parameter WorkRegistryV2.removeValidator(uint256,address)._validator (src/WorkRegistryV2.sol#174-175) is not in mixedCase
+Parameter WorkRegistryV2.changeMode(uint256,WorkRegistryV2.ValidationMode)._projectId (src/WorkRegistryV2.sol#181) is not in mixedCase
+Parameter WorkRegistryV2.changeMode(uint256,WorkRegistryV2.ValidationMode)._newMode (src/WorkRegistryV2.sol#181-182) is not in mixedCase
+Parameter WorkRegistryV2.submitWork(uint256,bytes32,string)._projectId (src/WorkRegistryV2.sol#191) is not in mixedCase
+Parameter WorkRegistryV2.submitWork(uint256,bytes32,string)._hash (src/WorkRegistryV2.sol#191) is not in mixedCase
+Parameter WorkRegistryV2.submitWork(uint256,bytes32,string)._uri (src/WorkRegistryV2.sol#191-192) is not in mixedCase
+Parameter WorkRegistryV2.validateWork(uint256,uint8,uint8,bool)._workId (src/WorkRegistryV2.sol#213-214) is not in mixedCase
+Parameter WorkRegistryV2.validateWork(uint256,uint8,uint8,bool)._complexity (src/WorkRegistryV2.sol#214) is not in mixedCase
+Parameter WorkRegistryV2.validateWork(uint256,uint8,uint8,bool)._quality (src/WorkRegistryV2.sol#215) is not in mixedCase
+Parameter WorkRegistryV2.validateWork(uint256,uint8,uint8,bool)._approve (src/WorkRegistryV2.sol#215) is not in mixedCase
+Reference: https://github.com/crytic/slither/wiki/Detector-Documentation#conformance-to-solidity-naming-conventions
+INFO:Slither:. analyzed (21 contracts with 102 detectors), 38 result(s) found
