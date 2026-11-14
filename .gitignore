@@ -21,3 +21,4 @@ docs/
 .env
 *.recovery.lock
 *.recovery.lock
+*.recovery.lock
