@@ -17,13 +17,17 @@
 **Почему FP (для MVP):** Для выбора 3 арбитров из пула используется `block.prevrandao` и `block.timestamp`. Хотя валидатор может слегка повлиять на `timestamp`, вероятность подобрать время так, чтобы выбрать конкретных арбитров (и обойти защиту Commit-Reveal), ничтожно мала.
 **План на V5:** Подключить Chainlink VRF для абсолютно честной случайности.
 
-### 2. `calls-loop` / `require-revert-in-loop` — V4:456 (Распределение наград)
+### 2. `calls-loop` / `require-revert-in-loop` — V4:463 (Распределение наград)
 **Warning:** `external call inside a loop`, `require inside a loop`
 **Почему FP:** В `resolveDispute` цикл ограничен 3 итерациями (3 арбитра). Никакого риска OutOfGas нет. Вызов `_sendEth` безопасен, так как CEI соблюден (статус `d.status` меняется до цикла).
 
 ### 3. `missing-events-access-control` — V4:233 (`leaveJuror`)
 **Warning:** `isJuror` is changed without an event
 **Почему FP:** Событие `JurorLeft` эмитится, но линтер не видит его из-за вызова `_sendEth` (который стоит между сменой стейта и эмитом). **Исправлено в коде:** `emit JurorLeft` перенесен до `_sendEth` (CEI).
+
+### 4. `environment-read-across-mutation` — test/WorkRegistryV4.t.sol
+**Warning:** `block.timestamp` may be reused across `vm.warp`
+**Почему FP:** Это предупреждение самого Foundry для тестов. Использование `block.timestamp + 2 days` в `vm.warp` — стандартная практика для прокрутки времени в тестах.
 
 ---
 
@@ -52,3 +56,4 @@
 ## Устранено (реальные фиксы)
 - **`reentrancy-eth` в resolveDispute (V3):** `_releaseEscrow` и `w.escrow=0` перенесены до `_sendEth` (CEI-фикс). Перепрогон Slither — детектор не срабатывает.
 - **Экономическая дыра (V4):** В V4 добавлен слэшинг валидатора (`_slashHalf(w.validatorOf)`) при победе заказчика.
+- **Ничья при прогуле (V4):** Если проголосовало 2 из 3 (ничья 1:1), побеждает инициатор спора.
