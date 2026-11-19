@@ -404,6 +404,9 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         if (block.timestamp <= workDisputeWindowEnd[workId]) revert DisputeWindowOpen();
         if (w.escrow == 0) revert InvalidStatus();
 
+        // Если минт падал на validateWork, а retryMint восстановил его,
+        // rep ещё не начислена: фиксируем одобрение здесь (идемпотентно).
+        _grantApprovalRep(workId);
         _releaseEscrow(workId);
     }
 
@@ -887,6 +890,15 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     }
 
     /// @dev Одобрение работы: +30 автору и +1 валидатору, ровно один раз.
+    ///      Единственная точка начисления rep за одобрение. Вызывается из:
+    ///        - validateWork (минт в escrow успешен);
+    ///        - settleFailedMint (минт не восстановился после окна);
+    ///        - _mintAndPayAuthor (победа автора в споре по REJECTED);
+    ///        - CANCELLED-ветки resolveDispute при priorStatus APPROVED_PENDING
+    ///          без escrow (сбой минта).
+    ///      Идемпотентность держится на repGranted[workId]: отмена спора
+    ///      (cancelDispute) не сбрасывает флаг, поэтому approve → cancel →
+    ///      reopen → resolve не начисляет rep повторно.
     function _grantApprovalRep(uint256 workId) internal {
         if (repGranted[workId]) return;
         repGranted[workId] = true;

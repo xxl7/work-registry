@@ -573,6 +573,69 @@ contract WorkRegistryV6Test is Test {
         assertEq(registry.rep(user), 10, "rep unchanged");
     }
 
+    function test_RepGrantedOnceAcrossCancelAndReopen() public {
+        uint256 pid = _project();
+        uint256 wid = _work(pid);
+
+        vm.prank(validator);
+        registry.validateWork(wid, 0, 0, true);
+        assertEq(registry.rep(author), 30, "author +30 on approve");
+        assertEq(registry.rep(validator), 101, "validator +1 on approve");
+        assertTrue(registry.repGranted(wid), "repGranted set on approve");
+
+        uint256 dep = registry.disputeDeposit(pid);
+
+        // Первый спор остаётся без жюри и отменяется по таймауту.
+        vm.prank(projectOwner);
+        uint256 did = registry.openDispute{value: dep}(wid, "first");
+        uint256 seedBlock = registry.disputeSeedBlock(did);
+        vm.roll(seedBlock + registry.SEED_WINDOW() + 1);
+        registry.cancelDispute(did);
+
+        assertEq(uint256(_status(wid)), uint256(WorkRegistryV6.WorkStatusV6.APPROVED_PENDING));
+        assertEq(registry.rep(author), 30, "no regrant on cancel");
+        assertEq(registry.rep(validator), 101, "no regrant to validator on cancel");
+
+        // Повторный спор в том же временном окне: победа автора.
+        vm.prank(projectOwner);
+        uint256 did2 = registry.openDispute{value: dep}(wid, "second");
+        _assign(did2);
+        _voteAll(did2, true);
+        registry.resolveDispute(did2);
+
+        assertEq(uint256(_status(wid)), uint256(WorkRegistryV6.WorkStatusV6.APPROVED));
+        assertEq(registry.rep(author), 30, "still 30, not 60");
+        // Валидатор наказан слэшем (101 -> 51), а не получил ещё +1.
+        assertEq(registry.rep(validator), 51, "validator slashed, not regranted");
+    }
+
+    function test_RepGrantedAfterRetryMintFinalize() public {
+        uint256 pid = _project();
+        uint256 wid = _work(pid);
+
+        // Минт падает на approve: rep не начисляется, пока выплаты нет
+        token.revokeRole(token.MINTER_ROLE(), address(registry));
+        vm.prank(validator);
+        registry.validateWork(wid, 0, 0, true);
+        assertEq(registry.rep(author), 0, "no rep while mint failed");
+
+        // retryMint восстанавливает escrow, но rep ещё не фиксируется
+        token.grantRole(token.MINTER_ROLE(), address(registry));
+        registry.retryMint(wid);
+        assertEq(registry.rep(author), 0, "retryMint grants nothing yet");
+
+        // Терминальное одобрение: ровно одно начисление
+        vm.warp(registry.workDisputeWindowEnd(wid) + 1);
+        registry.finalizeWork(wid);
+
+        assertEq(registry.rep(author), 30, "author +30 once on finalize");
+        assertEq(registry.rep(validator), 101, "validator +1 once on finalize");
+        assertTrue(registry.repGranted(wid), "repGranted set");
+
+        vm.expectRevert(WorkRegistryV6.InvalidStatus.selector);
+        registry.finalizeWork(wid);
+    }
+
     // ------------------------------------------------------------------
     // Pull-выплаты ERC20
     // ------------------------------------------------------------------
