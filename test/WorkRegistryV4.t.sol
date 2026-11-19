@@ -15,6 +15,9 @@ contract WorkRegistryV4Test is Test {
     address public juror1 = address(0x4);
     address public juror2 = address(0x5);
     address public juror3 = address(0x6);
+    address public juror4 = address(0x7);
+    address public juror5 = address(0x8);
+    address public juror6 = address(0x9);
 
     uint256 public constant DEPOSIT = 0.001 ether;
     uint256 public constant REWARD = 100 ether;
@@ -34,11 +37,14 @@ contract WorkRegistryV4Test is Test {
         registry.grantRep(juror1, 100);
         registry.grantRep(juror2, 100);
         registry.grantRep(juror3, 100);
+        registry.grantRep(juror4, 100);
+        registry.grantRep(juror5, 100);
+        registry.grantRep(juror6, 100);
         vm.stopPrank();
 
         // Арбитры вносят стейк и попадают в пул
-        address[3] memory jurors = [juror1, juror2, juror3];
-        for (uint i = 0; i < 3; i++) {
+        address[6] memory jurors = [juror1, juror2, juror3, juror4, juror5, juror6];
+        for (uint i = 0; i < 6; i++) {
             vm.deal(jurors[i], 1 ether);
             vm.prank(jurors[i]);
             registry.becomeJuror{value: 0.01 ether}();
@@ -78,30 +84,28 @@ contract WorkRegistryV4Test is Test {
 
         // 5. Жюри голосует ЗА ВАЛИДАТОРА (Заказчик выигрывает) через Commit-Reveal
         uint256 disputeId = 0;
+        // Получаем реальное жюри, которое выбрал контракт
+        address[3] memory jury = registry.getJury(disputeId);
         bytes32 salt1 = keccak256("salt1");
         bytes32 salt2 = keccak256("salt2");
-        
-        // Commit фаза
-        vm.prank(juror1);
-        registry.commitVote(disputeId, keccak256(abi.encodePacked(false, salt1, disputeId, juror1)));
-        vm.prank(juror2);
-        registry.commitVote(disputeId, keccak256(abi.encodePacked(false, salt2, disputeId, juror2)));
-
-        // juror3 тоже голосует (чтобы набрать кворум 3)
         bytes32 salt3 = keccak256("salt3");
-        vm.prank(juror3);
-        registry.commitVote(disputeId, keccak256(abi.encodePacked(false, salt3, disputeId, juror3)));
 
-        // Прокручиваем время (Commit -> Reveal)
+        // Commit фаза (голосуют все 3 члена жюри "За Валидатора")
+        vm.prank(jury[0]);
+        registry.commitVote(disputeId, keccak256(abi.encodePacked(false, salt1, disputeId, jury[0])));
+        vm.prank(jury[1]);
+        registry.commitVote(disputeId, keccak256(abi.encodePacked(false, salt2, disputeId, jury[1])));
+        vm.prank(jury[2]);
+        registry.commitVote(disputeId, keccak256(abi.encodePacked(false, salt3, disputeId, jury[2])));
+
         vm.warp(block.timestamp + 2 days + 1);
 
         // Reveal фаза
-        vm.prank(juror1);
+        vm.prank(jury[0]);
         registry.revealVote(disputeId, false, salt1);
-        vm.prank(juror2);
+        vm.prank(jury[1]);
         registry.revealVote(disputeId, false, salt2);
-
-        vm.prank(juror3);
+        vm.prank(jury[2]);
         registry.revealVote(disputeId, false, salt3);
 
         // Прокручиваем время (Reveal -> Resolve)
@@ -167,20 +171,22 @@ contract WorkRegistryV4Test is Test {
         vm.prank(owner);
         registry.openDispute{value: DISPUTE_DEPOSIT}(0, "ipfs://dispute");
 
-        // Голосуют двое: juror1 За Автора, juror2 За Валидатора (Ничья 1:1)
+        // Получаем реальное жюри
+        address[3] memory jury = registry.getJury(0);
         bytes32 salt1 = keccak256("salt1");
         bytes32 salt2 = keccak256("salt2");
         
-        vm.prank(juror1);
-        registry.commitVote(0, keccak256(abi.encodePacked(true, salt1, uint256(0), juror1))); // true = За Автора
-        vm.prank(juror2);
-        registry.commitVote(0, keccak256(abi.encodePacked(false, salt2, uint256(0), juror2))); // false = За Валидатора
+        // Голосуют двое из трех: Первый За Автора, Второй За Валидатора (Ничья 1:1)
+        vm.prank(jury[0]);
+        registry.commitVote(0, keccak256(abi.encodePacked(true, salt1, uint256(0), jury[0]))); // true = За Автора
+        vm.prank(jury[1]);
+        registry.commitVote(0, keccak256(abi.encodePacked(false, salt2, uint256(0), jury[1]))); // false = За Валидатора
 
         vm.warp(block.timestamp + 2 days + 1);
         
-        vm.prank(juror1);
+        vm.prank(jury[0]);
         registry.revealVote(0, true, salt1);
-        vm.prank(juror2);
+        vm.prank(jury[1]);
         registry.revealVote(0, false, salt2);
 
         vm.warp(block.timestamp + 1 days + 1);
@@ -219,4 +225,37 @@ function test_getters_work() public {
         assertEq(registry.getCommit(0, jury[0]), bytes32(0), "Initial commit should be 0");
 }
 
+function test_jury_excludes_stakeholders() public {
+        // Создаем проект
+        vm.deal(owner, 1 ether);
+        vm.prank(owner);
+        registry.registerProject(REWARD, DEPOSIT, 100, WorkRegistryV4.ValidationMode.DELEGATED);
+        
+        // Валидатор 2 (validator) добавлен
+        vm.prank(owner);
+        registry.addValidator(0, validator);
+
+        // Автор подает работу
+        vm.deal(author, 1 ether);
+        vm.prank(author);
+        registry.submitWork{value: DEPOSIT}(0, "ipfs://work", 3);
+
+        // Валидатор одобряет
+        vm.prank(validator);
+        registry.validateWork(0, 3, 100, true);
+
+        // Заказчик открывает спор
+        vm.prank(owner);
+        registry.openDispute{value: DISPUTE_DEPOSIT}(0, "ipfs://dispute");
+
+        // Получаем выбранное жюри
+        address[3] memory jury = registry.getJury(0);
+
+        // Проверяем, что в жюри НЕТ автора, заказчика или валидатора
+        for (uint i = 0; i < 3; i++) {
+            assertTrue(jury[i] != author, "Author should not be in jury");
+            assertTrue(jury[i] != owner, "Owner should not be in jury");
+            assertTrue(jury[i] != validator, "Validator should not be in jury");
+        }
+}
 }
