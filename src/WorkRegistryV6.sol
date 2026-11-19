@@ -770,7 +770,11 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         if (w.status != WorkStatusV6.APPROVED) revert InvalidStatus();
         if (rewardPaid[workId]) revert InvalidStatus();
 
-        // CEI: при реверте ниже состояние откатится и pendingReward восстановится
+        // CEI: pendingReward обнуляется только вместе с успешным минтом.
+        // Если минт ниже падает, весь вызов откатывается и награда
+        // остаётся в pendingReward — повторные попытки идемпотентны.
+        // rewardPaid ставится в _releaseEscrow, поэтому двойной выплаты
+        // быть не может даже при ручном вызове claimReward дважды.
         pendingReward[workId] = 0;
 
         if (!_mintToEscrow(workId, amount)) revert MintFailedRevert();

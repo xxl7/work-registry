@@ -375,6 +375,54 @@ contract WorkRegistryV6Test is Test {
     }
 
     // ------------------------------------------------------------------
+    // claimReward: двойной сбой минта не теряет награду
+    // ------------------------------------------------------------------
+    function test_ClaimRewardTwiceFailsThenSucceeds() public {
+        uint256 pid = _project();
+        uint256 wid = _work(pid);
+
+        // Минт сломан на approve -> pendingReward после окна спора
+        token.revokeRole(token.MINTER_ROLE(), address(registry));
+        vm.prank(validator);
+        registry.validateWork(wid, 0, 0, true);
+
+        vm.warp(registry.workDisputeWindowEnd(wid) + 1);
+        registry.settleFailedMint(wid);
+
+        assertEq(uint256(_status(wid)), uint256(WorkRegistryV6.WorkStatusV6.APPROVED));
+        assertEq(registry.pendingReward(wid), REWARD, "reward pending");
+        assertFalse(registry.rewardPaid(wid), "not paid");
+
+        // Первый сбой: реверт, pendingReward цел
+        vm.expectRevert(WorkRegistryV6.MintFailedRevert.selector);
+        registry.claimReward(wid);
+        assertEq(registry.pendingReward(wid), REWARD, "intact after failure 1");
+        assertFalse(registry.rewardPaid(wid), "still unpaid after failure 1");
+
+        // Второй сбой: минт всё ещё сломан, pendingReward снова цел
+        vm.expectRevert(WorkRegistryV6.MintFailedRevert.selector);
+        registry.claimReward(wid);
+        assertEq(registry.pendingReward(wid), REWARD, "intact after failure 2");
+        assertFalse(registry.rewardPaid(wid), "still unpaid after failure 2");
+
+        // Восстановили минт: выплата ровно один раз
+        token.grantRole(token.MINTER_ROLE(), address(registry));
+        registry.claimReward(wid);
+
+        uint256 fee = (REWARD * FEE_BPS) / 10_000;
+        assertEq(registry.pendingReward(wid), 0, "pending cleared");
+        assertTrue(registry.rewardPaid(wid), "paid once");
+        assertEq(registry.pendingTokenWithdrawals(author), REWARD - fee, "author payout");
+        assertEq(registry.pendingTokenWithdrawals(address(this)), fee, "protocol fee");
+
+        // Повторный claim: NothingToWithdraw, балансы не меняются
+        vm.expectRevert(WorkRegistryV6.NothingToWithdraw.selector);
+        registry.claimReward(wid);
+        assertEq(registry.pendingTokenWithdrawals(author), REWARD - fee, "no double pay");
+        assertEq(registry.pendingTokenWithdrawals(address(this)), fee, "no double fee");
+    }
+
+    // ------------------------------------------------------------------
     // (б): выбор жюри по будущему blockhash
     // ------------------------------------------------------------------
     function test_AssignJuryRequiresMatureSeed() public {
