@@ -33,9 +33,17 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     uint256 public constant MAX_REWARD       = 1000 ether;
     uint16  public constant MAX_FEE_BPS      = 200;
     /// @dev Депозит спора = 0.5% от награды проекта (в пределах min/max).
+    ///      Решение A: потолок поднят с 1 ETH до 5 ETH, чтобы cap не ломал
+    ///      пропорцию во всём разрешённом диапазоне наград. 0.5% от
+    ///      MAX_REWARD (1000 ETH) = 5 ETH, то есть внутри лимита
+    ///      registerProject() соотношение всегда 1:200, а cap срабатывает
+    ///      только на границе (reward == MAX_REWARD). Прежний cap 1 ETH
+    ///      включался уже при reward > 200 ETH и превращал 0.5% в 0.1%
+    ///      на верхнем конце — депозит переставал масштабироваться с
+    ///      величиной спора.
     uint256 public constant DISPUTE_DEPOSIT_BPS = 50;
     uint256 public constant MIN_DISPUTE_DEPOSIT = 0.01 ether;
-    uint256 public constant MAX_DISPUTE_DEPOSIT = 1 ether;
+    uint256 public constant MAX_DISPUTE_DEPOSIT = 5 ether;
     /// @dev Таймлок на выдачу репутации: owner не может выдать rep мгновенно.
     uint256 public constant REP_GRANT_DELAY  = 2 days;
     uint256 public constant REP_AUTHOR_OK    = 30;
@@ -929,7 +937,49 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
 
     /// @notice Депозит спора для проекта: 0.5% от награды в пределах min/max.
     function disputeDeposit(uint256 projectId) public view returns (uint256) {
-        uint256 scaled = (projects[projectId].reward * DISPUTE_DEPOSIT_BPS) / 10_000;
+        return _depositAt(projects[projectId].reward);
+    }
+
+    /// @notice Экономика спора и порог безубыточности подкупа жюри.
+    /// @dev Модель подкупа. Чтобы перевернуть исход, атакующему нужны
+    ///      2 из 3 арбитров: двое купленных всегда составляют большинство.
+    ///      При успешном подкупе инициатор теряет половину депозита
+    ///      (winnerHalf возвращается, но jurorPool уходит жюри), поэтому
+    ///      его чистый выигрыш = reward - deposit/2.
+    ///      Каждому арбитру нужно компенсировать выплату, которую он
+    ///      получает за честный голос, и стейк, остающийся под риском:
+    ///      jurorPayout + JUROR_STAKE.
+    ///      Подкуп выгоден, когда
+    ///          2 * (jurorPayout + JUROR_STAKE) < reward - deposit/2.
+    ///      breakevenReward — награда, при которой неравенство обращается
+    ///      в равенство (ниже — подкуп невыгоден, выше — выгоден).
+    ///      Депозит и выплата кусочно-линейны по reward с наклоном < 1,
+    ///      поэтому неподвижная точка единственная; итерация сходится
+    ///      за 2 шага (при текущих параметрах — сразу после первого).
+    /// @return deposit        фактический депозит инициатора для проекта
+    /// @return jurorPool      доля депозита, идущая жюри (50%)
+    /// @return jurorPayout    выплата одному арбитру при раскрытии голоса
+    /// @return breakevenReward порог безубыточности подкупа большинства
+    function disputeEconomics(uint256 projectId)
+        public
+        view
+        returns (uint256 deposit, uint256 jurorPool, uint256 jurorPayout, uint256 breakevenReward)
+    {
+        deposit = _depositAt(projects[projectId].reward);
+        jurorPool = (deposit * JUROR_REWARD_BPS) / 10_000;
+        jurorPayout = jurorPool / JURY_SIZE;
+
+        uint256 r;
+        for (uint256 i = 0; i < 4; i++) {
+            uint256 d = _depositAt(r);
+            r = d / 2 + 2 * (((d * JUROR_REWARD_BPS) / 10_000) / JURY_SIZE + JUROR_STAKE);
+        }
+        breakevenReward = r;
+    }
+
+    /// @dev Депозит для произвольной награды: 0.5% в пределах min/max.
+    function _depositAt(uint256 reward) internal pure returns (uint256) {
+        uint256 scaled = (reward * DISPUTE_DEPOSIT_BPS) / 10_000;
         if (scaled < MIN_DISPUTE_DEPOSIT) return MIN_DISPUTE_DEPOSIT;
         if (scaled > MAX_DISPUTE_DEPOSIT) return MAX_DISPUTE_DEPOSIT;
         return scaled;

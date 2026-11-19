@@ -472,7 +472,44 @@ contract WorkRegistryV6Test is Test {
     function test_DisputeDepositScalesWithReward() public {
         assertEq(registry.disputeDeposit(_project(1 ether)), 0.01 ether, "min deposit");
         assertEq(registry.disputeDeposit(_project(100 ether)), 0.5 ether, "0.5% of reward");
-        assertEq(registry.disputeDeposit(_project(1000 ether)), 1 ether, "max deposit cap");
+        assertEq(registry.disputeDeposit(_project(1000 ether)), 5 ether, "0.5% at MAX_REWARD");
+    }
+
+    // ------------------------------------------------------------------
+    // (в, финал): экономика спора и порог безубыточности подкупа
+    // ------------------------------------------------------------------
+    function test_DisputeEconomicsBreakeven() public {
+        // Порог: 2 * (jurorPayout + JUROR_STAKE) + deposit/2 == reward.
+        // В области минимального депозита выплата фиксирована:
+        //   2 * (1666666666666666 + 5e16) + 5e15 = 108333333333333332
+        uint256 expectedBreakeven = 108_333_333_333_333_332;
+
+        _assertEconomics(1 ether, 0.01 ether, 0.005 ether, expectedBreakeven);
+        _assertEconomics(100 ether, 0.5 ether, 0.25 ether, expectedBreakeven);
+        _assertEconomics(1000 ether, 5 ether, 2.5 ether, expectedBreakeven);
+
+        // Ниже порога подкуп невыгоден (проверка самой границы).
+        (uint256 dTiny, , uint256 payTiny, uint256 beTiny) =
+            registry.disputeEconomics(_project(0.05 ether));
+        assertEq(beTiny, expectedBreakeven, "tiny: breakeven");
+        assertGt(2 * (payTiny + 0.05 ether) + dTiny / 2, 0.05 ether, "tiny: bribe unprofitable");
+    }
+
+    /// @dev Проверяет экономику проекта и выгодность подкупа большинства.
+    function _assertEconomics(
+        uint256 reward,
+        uint256 expectedDeposit,
+        uint256 expectedPool,
+        uint256 expectedBreakeven
+    ) internal {
+        (uint256 d, uint256 pool, uint256 pay, uint256 be) =
+            registry.disputeEconomics(_project(reward));
+
+        assertEq(d, expectedDeposit, "deposit");
+        assertEq(pool, expectedPool, "juror pool");
+        assertEq(pay, expectedPool / 3, "juror payout");
+        assertEq(be, expectedBreakeven, "breakeven");
+        assertLt(2 * (pay + 0.05 ether) + d / 2, reward, "bribe profitable");
     }
 
     // ------------------------------------------------------------------
