@@ -1,0 +1,956 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
+
+interface IMintableToken is IERC20 {
+    function mint(address to, uint256 amount) external;
+}
+
+/// @title WorkRegistryV6
+/// @notice Реестр работ, репутации и споров с commit-reveal жюри.
+/// @dev Все ETH- и ERC20-выплаты выполняются по pull-схеме
+///      (pendingWithdrawals / pendingTokenWithdrawals), чтобы сбой перевода
+///      не блокировал разрешение спора и не запирал стейки арбитров.
+contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
+    using SafeERC20 for IMintableToken;
+
+    // =====================================================================
+    // КОНСТАНТЫ
+    // =====================================================================
+    uint256 public constant VALIDATOR_REP    = 100;
+    uint256 public constant MIN_JURY_REP     = 50;
+    uint256 public constant JURY_SIZE        = 3;
+    /// @dev Жёсткий предел пула: гарантирует, что выбор жюри и удаление
+    ///      арбитра не выйдут за лимит газа блока.
+    uint256 public constant MAX_JURORS       = 200;
+
+    uint256 public constant DISPUTE_WINDOW   = 24 hours;
+    uint256 public constant MAX_REWARD       = 1000 ether;
+    uint16  public constant MAX_FEE_BPS      = 200;
+    /// @dev Депозит спора = 0.5% от награды проекта (в пределах min/max).
+    uint256 public constant DISPUTE_DEPOSIT_BPS = 50;
+    uint256 public constant MIN_DISPUTE_DEPOSIT = 0.01 ether;
+    uint256 public constant MAX_DISPUTE_DEPOSIT = 1 ether;
+    /// @dev Таймлок на выдачу репутации: owner не может выдать rep мгновенно.
+    uint256 public constant REP_GRANT_DELAY  = 2 days;
+    uint256 public constant REP_AUTHOR_OK    = 30;
+    uint256 public constant REP_VALIDATOR_OK = 1;
+
+    uint256 public constant JUROR_STAKE      = 0.05 ether;
+    uint256 public constant COMMIT_WINDOW    = 2 days;
+    uint256 public constant REVEAL_WINDOW    = 1 days;
+    /// @dev Доля депозита спора, идущая в пул наград жюри (50%).
+    uint256 public constant JUROR_REWARD_BPS = 5000;
+    /// @dev Доля депозита спора, возвращаемая победившей стороне (50%).
+    uint256 public constant WINNER_SHARE_BPS = 5000;
+
+    /// @dev Задержка в блоках до блока-источника случайности (blockhash).
+    uint256 public constant SEED_DELAY  = 5;
+    /// @dev Окно в блоках, в течение которого blockhash ещё доступен
+    ///      (EVM хранит хэши только последних 256 блоков).
+    uint256 public constant SEED_WINDOW = 240;
+
+    uint256 public constant MAX_TOTAL_SUPPLY = 100_000_000 ether;
+
+    IMintableToken public immutable workToken;
+
+    // =====================================================================
+    // ПРОЕКТЫ
+    // =====================================================================
+    /// @dev mode и difficulty сохранены как метаданные для совместимости ABI
+    ///      и UI. На логику контракта они не влияют (валидация делегированная).
+    enum ValidationMode { SELF, DELEGATED }
+
+    struct Project {
+        address owner;
+        uint256 reward;
+        uint256 depositAmount;
+        uint16  feeBps;
+        bool    active;
+        ValidationMode mode;
+    }
+
+    uint256 public projectCount;
+    mapping(uint256 => Project) public projects;
+
+    // =====================================================================
+    // РАБОТЫ
+    // =====================================================================
+    enum WorkStatusV6 { NONE, PENDING, APPROVED_PENDING, APPROVED, REJECTED, DISPUTED }
+
+    struct Work {
+        uint256 projectId;
+        address author;
+        string  uri;
+        uint8   difficulty;
+        WorkStatusV6 status;
+        uint256 deposit;
+        address validatorOf;
+        uint256 escrow;
+    }
+
+    uint256 public workCount;
+    mapping(uint256 => Work) public works;
+    mapping(uint256 => uint256) public workDisputeWindowEnd;
+
+    // =====================================================================
+    // РЕПУТАЦИЯ
+    // =====================================================================
+    mapping(address => uint256) public rep;
+    mapping(uint256 => mapping(address => bool)) public isValidator;
+    /// @dev Репутация за одобрение работы начислена ровно один раз.
+    mapping(uint256 => bool) public repGranted;
+
+    struct RepGrant {
+        uint256 amount;
+        uint256 eta;
+    }
+    mapping(address => RepGrant) public pendingRepGrants;
+
+    // =====================================================================
+    // ПУЛ АРБИТРОВ
+    // =====================================================================
+    address[] public activeJurors;
+    mapping(address => bool) public isJuror;
+    mapping(address => uint256) public jurorStake;
+
+    // =====================================================================
+    // СПОРЫ
+    // =====================================================================
+    enum DisputeStatus { NONE, OPEN, RESOLVED_AUTHOR, RESOLVED_VALIDATOR, CANCELLED }
+
+    struct Dispute {
+        uint256 workId;
+        address initiator;
+        string  reasonURI;
+        uint256 createdAt;
+        uint256 commitDeadline;
+        uint256 revealDeadline;
+        DisputeStatus status;
+        uint256 votesForAuthor;
+        uint256 votesForValidator;
+        /// @dev Блок, хэш которого используется как источник случайности.
+        uint256 seedBlock;
+        /// @dev Жюри выбрано и стейки зарезервированы; голосование открыто.
+        bool juryAssigned;
+        /// @dev Статус работы на момент открытия спора (для CANCELLED).
+        WorkStatusV6 priorStatus;
+        /// @dev Фактический депозит спора (масштабируется от награды).
+        uint256 deposit;
+        address[JURY_SIZE] jury;
+        mapping(address => bytes32) commits;
+        mapping(address => bool) revealed;
+    }
+
+    uint256 public disputeCount;
+    mapping(uint256 => Dispute) public disputes;
+
+    // =====================================================================
+    // БЕЗОПАСНОСТЬ И УЧЁТ СРЕДСТВ
+    // =====================================================================
+    mapping(address => uint256) public pendingWithdrawals;
+    mapping(address => uint256) public pendingTokenWithdrawals;
+
+    /// @dev Стейк, зарезервированный под конкретный активный спор.
+    ///      Один арбитр может участвовать только в одном споре одновременно.
+    mapping(address => uint256) public lockedStakes;
+
+    mapping(uint256 => bool) public mintFailed;
+    mapping(uint256 => bool) public disputeResolved;
+    /// @dev Награда по работе выплачена (ровно один раз).
+    mapping(uint256 => bool) public rewardPaid;
+    /// @dev Отложенная награда: минт не удался при разрешении спора,
+    ///      но спор уже закрыт. Забирается через claimReward().
+    mapping(uint256 => uint256) public pendingReward;
+
+    uint256 public totalMinted;
+
+    // =====================================================================
+    // СОБЫТИЯ
+    // =====================================================================
+    event ProjectRegistered(uint256 indexed projectId, address indexed owner, uint256 reward, uint16 feeBps, ValidationMode mode);
+    event ProjectActiveSet(uint256 indexed projectId, bool active);
+    event ValidatorAdded(uint256 indexed projectId, address indexed validator);
+    event ValidatorRemoved(uint256 indexed projectId, address indexed validator);
+    event RepGranted(address indexed user, uint256 amount);
+    event RepGrantQueued(address indexed user, uint256 amount, uint256 eta);
+    event RepGrantCancelled(address indexed user);
+    event WorkSubmitted(uint256 indexed workId, uint256 indexed projectId, address indexed author, uint256 deposit);
+    event WorkApprovedPending(uint256 indexed workId, address indexed validator, uint256 disputeWindowEnd, uint256 escrow);
+    event WorkRejected(uint256 indexed workId, address indexed validator);
+    event WorkFinalized(uint256 indexed workId, address indexed author, uint256 payout, uint256 fee);
+    event MintFailed(uint256 indexed workId, bytes reason);
+    event MintRetried(uint256 indexed workId, bool success);
+    event DisputeOpened(uint256 indexed disputeId, uint256 indexed workId, address indexed initiator, string reasonURI);
+    event JuryAssigned(uint256 indexed disputeId, address juror1, address juror2, address juror3);
+    event DisputeCancelled(uint256 indexed disputeId, uint256 refund);
+    event DisputeResolved(uint256 indexed disputeId, DisputeStatus status, uint256 votesForAuthor, uint256 votesForValidator);
+    event RepSlashed(address indexed user, uint256 amount);
+    event TreasuryPaid(uint256 indexed workId, uint256 amount);
+    event JurorJoined(address indexed juror, uint256 stake);
+    event JurorLeft(address indexed juror);
+    event VoteCommitted(uint256 indexed disputeId, address indexed juror);
+    event VoteRevealed(uint256 indexed disputeId, address indexed juror, bool supportAuthor);
+    event JurorSlashed(address indexed juror, uint256 amount);
+    event Withdrawn(address indexed user, uint256 amount);
+    event TokenWithdrawn(address indexed user, uint256 amount);
+    event RewardPaid(uint256 indexed workId, address indexed author, uint256 payout, uint256 fee);
+    event RewardDeferred(uint256 indexed workId, address indexed author, uint256 amount);
+
+    // =====================================================================
+    // ОШИБКИ
+    // =====================================================================
+    error NotProjectOwner();
+    error NotAValidator();
+    error CannotValidateOwnWork();
+    error ProjectInactive();
+    error FeeTooHigh();
+    error InvalidStatus();
+    error WrongDeposit();
+    error DisputeWindowClosed();
+    error DisputeWindowOpen();
+    error NotAuthorOrOwner();
+    error RepTooLow();
+    error AlreadyVoted();
+    error VotingClosed();
+    error DisputeNotOpen();
+    error TransferFailed();
+    error NothingToRetry();
+    error NotEnoughJurors();
+    error NotSelectedAsJuror();
+    error InvalidReveal();
+    error AlreadyRevealed();
+    error StakeLocked();
+    error NothingToWithdraw();
+    error RewardTooHigh();
+    error RewardTooLow();
+    error JuryPoolFull();
+    error AlreadyJuror();
+    error ZeroAddress();
+    error CannotRenounceOwnership();
+    error StakeAccountingError();
+    error MintFailedRevert();
+    error SeedNotReady();
+    error SeedExpired();
+    error JuryAlreadyAssigned();
+    error JuryNotAssigned();
+    error MintNotFailed();
+    error TimelockNotReady();
+
+    constructor(address _workToken, address _owner) Ownable(_owner) {
+        if (_workToken == address(0)) revert ZeroAddress();
+        workToken = IMintableToken(_workToken);
+    }
+
+    // =====================================================================
+    // ПРОЕКТЫ
+    // =====================================================================
+    function registerProject(uint256 reward, uint256 depositAmount, uint16 feeBps, ValidationMode mode)
+        external
+        returns (uint256 projectId)
+    {
+        if (feeBps > MAX_FEE_BPS) revert FeeTooHigh();
+        if (reward > MAX_REWARD) revert RewardTooHigh();
+        if (reward == 0) revert RewardTooLow();
+
+        projectId = projectCount++;
+        projects[projectId] = Project({
+            owner: msg.sender,
+            reward: reward,
+            depositAmount: depositAmount,
+            feeBps: feeBps,
+            active: true,
+            mode: mode
+        });
+        emit ProjectRegistered(projectId, msg.sender, reward, feeBps, mode);
+    }
+
+    function setProjectActive(uint256 projectId, bool active) external {
+        if (projects[projectId].owner != msg.sender) revert NotProjectOwner();
+        projects[projectId].active = active;
+        emit ProjectActiveSet(projectId, active);
+    }
+
+    function addValidator(uint256 projectId, address validator) external {
+        if (projects[projectId].owner != msg.sender) revert NotProjectOwner();
+        if (validator == address(0)) revert ZeroAddress();
+        if (rep[validator] < VALIDATOR_REP) revert NotAValidator();
+        isValidator[projectId][validator] = true;
+        emit ValidatorAdded(projectId, validator);
+    }
+
+    function removeValidator(uint256 projectId, address validator) external {
+        if (projects[projectId].owner != msg.sender) revert NotProjectOwner();
+        isValidator[projectId][validator] = false;
+        emit ValidatorRemoved(projectId, validator);
+    }
+
+    /// @notice Постановка выдачи репутации в таймлок.
+    /// @dev Защита от мгновенного создания валидаторов/арбитров при
+    ///      компрометации ключа owner. Новый вызов перезаписывает очередь.
+    function queueRepGrant(address user, uint256 amount) external onlyOwner {
+        if (user == address(0)) revert ZeroAddress();
+        if (amount == 0) revert InvalidStatus();
+
+        uint256 eta = block.timestamp + REP_GRANT_DELAY;
+        pendingRepGrants[user] = RepGrant({amount: amount, eta: eta});
+        emit RepGrantQueued(user, amount, eta);
+    }
+
+    function cancelRepGrant(address user) external onlyOwner {
+        delete pendingRepGrants[user];
+        emit RepGrantCancelled(user);
+    }
+
+    function executeRepGrant(address user) external nonReentrant {
+        RepGrant memory grant = pendingRepGrants[user];
+        if (grant.amount == 0) revert NothingToRetry();
+        if (block.timestamp < grant.eta) revert TimelockNotReady();
+
+        delete pendingRepGrants[user];
+        rep[user] += grant.amount;
+        emit RepGranted(user, grant.amount);
+    }
+
+    // =====================================================================
+    // РАБОТЫ
+    // =====================================================================
+    function submitWork(uint256 projectId, string calldata uri, uint8 difficulty)
+        external
+        payable
+        returns (uint256 workId)
+    {
+        Project memory p = projects[projectId];
+        if (!p.active) revert ProjectInactive();
+        if (msg.value != p.depositAmount) revert WrongDeposit();
+
+        workId = workCount++;
+        works[workId] = Work({
+            projectId: projectId,
+            author: msg.sender,
+            uri: uri,
+            difficulty: difficulty,
+            status: WorkStatusV6.PENDING,
+            deposit: msg.value,
+            validatorOf: address(0),
+            escrow: 0
+        });
+        emit WorkSubmitted(workId, projectId, msg.sender, msg.value);
+    }
+
+    function validateWork(uint256 workId, uint8, uint8, bool approve) external nonReentrant {
+        Work storage w = works[workId];
+        if (w.status != WorkStatusV6.PENDING) revert InvalidStatus();
+
+        Project memory p = projects[w.projectId];
+        if (!p.active) revert ProjectInactive();
+
+        // Владелец проекта и автор не могут валидировать (фикс C-2)
+        if (p.owner == msg.sender) revert CannotValidateOwnWork();
+        if (w.author == msg.sender) revert CannotValidateOwnWork();
+        if (!isValidator[w.projectId][msg.sender]) revert NotAValidator();
+
+        w.validatorOf = msg.sender;
+
+        if (!approve) {
+            uint256 dep = w.deposit;
+            w.deposit = 0;
+            w.status = WorkStatusV6.REJECTED;
+            _credit(w.author, dep);
+            emit WorkRejected(workId, msg.sender);
+            return;
+        }
+
+        // Approve: депозит возвращается ДО обнуления (фикс H-3)
+        uint256 depositToRefund = w.deposit;
+        w.deposit = 0;
+        w.status = WorkStatusV6.APPROVED_PENDING;
+        workDisputeWindowEnd[workId] = block.timestamp + DISPUTE_WINDOW;
+        _credit(w.author, depositToRefund);
+
+        // Минт в escrow: статус APPROVED_PENDING ставится сразу, но при сбое
+        // минта mintFailed блокирует finalize/openDispute до retryMint.
+        bool success = _mintToEscrow(workId, p.reward);
+        if (success) {
+            w.escrow = p.reward;
+            _grantApprovalRep(workId);
+        }
+
+        emit WorkApprovedPending(workId, msg.sender, workDisputeWindowEnd[workId], p.reward);
+    }
+
+    function finalizeWork(uint256 workId) external nonReentrant {
+        Work storage w = works[workId];
+        if (w.status != WorkStatusV6.APPROVED_PENDING) revert InvalidStatus();
+        if (mintFailed[workId]) revert InvalidStatus();
+        if (disputeResolved[workId]) revert InvalidStatus();
+        if (block.timestamp <= workDisputeWindowEnd[workId]) revert DisputeWindowOpen();
+        if (w.escrow == 0) revert InvalidStatus();
+
+        _releaseEscrow(workId);
+    }
+
+    // =====================================================================
+    // ПУЛ АРБИТРОВ
+    // =====================================================================
+    function becomeJuror() external payable nonReentrant {
+        if (isJuror[msg.sender]) revert AlreadyJuror();
+        if (activeJurors.length >= MAX_JURORS) revert JuryPoolFull();
+        if (rep[msg.sender] < MIN_JURY_REP) revert RepTooLow();
+        if (msg.value != JUROR_STAKE) revert WrongDeposit();
+
+        isJuror[msg.sender] = true;
+        jurorStake[msg.sender] = msg.value;
+        activeJurors.push(msg.sender);
+        emit JurorJoined(msg.sender, msg.value);
+    }
+
+    function leaveJuror() external nonReentrant {
+        if (!isJuror[msg.sender]) revert NotAValidator();
+        // Нельзя выйти, пока стейк зарезервирован под активный спор (фикс C-5)
+        if (lockedStakes[msg.sender] != 0) revert StakeLocked();
+
+        uint256 stake = jurorStake[msg.sender];
+        if (stake == 0) revert NothingToWithdraw();
+
+        isJuror[msg.sender] = false;
+        jurorStake[msg.sender] = 0;
+        _removeJuror(msg.sender);
+
+        _credit(msg.sender, stake);
+        emit JurorLeft(msg.sender);
+    }
+
+    function _removeJuror(address juror) internal {
+        uint256 len = activeJurors.length;
+        for (uint256 i = 0; i < len; i++) {
+            if (activeJurors[i] == juror) {
+                activeJurors[i] = activeJurors[len - 1];
+                activeJurors.pop();
+                break;
+            }
+        }
+    }
+
+    // =====================================================================
+    // СПОРЫ
+    // =====================================================================
+    function openDispute(uint256 workId, string calldata reasonURI)
+        external
+        payable
+        nonReentrant
+        returns (uint256 disputeId)
+    {
+        // Работа может быть оспорена только один раз (фикс C-1/C-6)
+        if (disputeResolved[workId]) revert InvalidStatus();
+
+        Work storage w = works[workId];
+        if (w.author == address(0)) revert InvalidStatus();
+
+        Project memory p = projects[w.projectId];
+
+        // Депозит масштабируется от награды проекта
+        if (msg.value != disputeDeposit(w.projectId)) revert WrongDeposit();
+
+        if (w.status == WorkStatusV6.REJECTED) {
+            if (msg.sender != w.author) revert NotAuthorOrOwner();
+        } else if (w.status == WorkStatusV6.APPROVED_PENDING) {
+            if (block.timestamp > workDisputeWindowEnd[workId]) revert DisputeWindowClosed();
+            if (msg.sender != p.owner) revert NotAuthorOrOwner();
+        } else {
+            revert InvalidStatus();
+        }
+
+        disputeId = disputeCount++;
+        Dispute storage d = disputes[disputeId];
+        d.workId = workId;
+        d.initiator = msg.sender;
+        d.reasonURI = reasonURI;
+        d.createdAt = block.timestamp;
+        // Жюри выбирается позже, по хэшу будущего блока: инициатор
+        // не может подобрать состав жюри, выбирая момент открытия спора.
+        d.seedBlock = block.number + SEED_DELAY;
+        d.priorStatus = w.status;
+        d.deposit = msg.value;
+        d.status = DisputeStatus.OPEN;
+
+        w.status = WorkStatusV6.DISPUTED;
+        emit DisputeOpened(disputeId, workId, msg.sender, reasonURI);
+    }
+
+    /// @notice Выбор жюри по хэшу блока, зафиксированного при открытии спора.
+    /// @dev Permissionless: вызвать может любой после созревания seed-блока.
+    ///      Состав выбирается частичным перемешиванием Фишера–Йетса по
+    ///      списку подходящих арбитров — равномерно, без циклического скана.
+    function assignJury(uint256 disputeId) external nonReentrant {
+        Dispute storage d = disputes[disputeId];
+        if (d.status != DisputeStatus.OPEN) revert DisputeNotOpen();
+        if (d.juryAssigned) revert JuryAlreadyAssigned();
+
+        uint256 seedBlock = d.seedBlock;
+        if (block.number <= seedBlock) revert SeedNotReady();
+        if (block.number > seedBlock + SEED_WINDOW) revert SeedExpired();
+
+        bytes32 blockHash = blockhash(seedBlock);
+        if (blockHash == 0) revert SeedNotReady();
+
+        Work storage w = works[d.workId];
+        Project memory p = projects[w.projectId];
+
+        // Собираем всех подходящих арбитров
+        uint256 poolSize = activeJurors.length;
+        address[] memory eligible = new address[](poolSize);
+        uint256 eligibleCount;
+
+        for (uint256 i = 0; i < poolSize; i++) {
+            address candidate = activeJurors[i];
+            if (!isJuror[candidate]) continue;
+            if (lockedStakes[candidate] != 0) continue;
+            if (_isStakeholder(candidate, w, p, d.initiator)) continue;
+            eligible[eligibleCount++] = candidate;
+        }
+        if (eligibleCount < JURY_SIZE) revert NotEnoughJurors();
+
+        uint256 rnd = uint256(keccak256(abi.encodePacked(blockHash, disputeId, address(this))));
+
+        for (uint256 i = 0; i < JURY_SIZE; i++) {
+            rnd = uint256(keccak256(abi.encodePacked(rnd, i)));
+            uint256 j = i + (rnd % (eligibleCount - i));
+
+            (eligible[i], eligible[j]) = (eligible[j], eligible[i]);
+            address chosen = eligible[i];
+
+            d.jury[i] = chosen;
+            lockedStakes[chosen] = JUROR_STAKE;
+        }
+
+        d.juryAssigned = true;
+        d.commitDeadline = block.timestamp + COMMIT_WINDOW;
+        d.revealDeadline = d.commitDeadline + REVEAL_WINDOW;
+
+        emit JuryAssigned(disputeId, d.jury[0], d.jury[1], d.jury[2]);
+    }
+
+    /// @notice Отмена спора, если жюри так и не было назначено.
+    /// @dev Возвращает депозит инициатору. disputeResolved не ставится:
+    ///      решения не было, поэтому работу можно оспорить снова.
+    function cancelDispute(uint256 disputeId) external nonReentrant {
+        Dispute storage d = disputes[disputeId];
+        if (d.status != DisputeStatus.OPEN) revert DisputeNotOpen();
+        if (d.juryAssigned) revert JuryAlreadyAssigned();
+        if (block.number <= d.seedBlock + SEED_WINDOW) revert DisputeWindowOpen();
+
+        d.status = DisputeStatus.CANCELLED;
+
+        Work storage w = works[d.workId];
+        // Решения не было: возвращаем работу в исходное состояние
+        w.status = (d.priorStatus == WorkStatusV6.APPROVED_PENDING)
+            ? WorkStatusV6.APPROVED_PENDING
+            : WorkStatusV6.REJECTED;
+
+        _credit(d.initiator, d.deposit);
+        emit DisputeCancelled(disputeId, d.deposit);
+    }
+
+    function commitVote(uint256 disputeId, bytes32 commitHash) external {
+        Dispute storage d = disputes[disputeId];
+        if (d.status != DisputeStatus.OPEN) revert DisputeNotOpen();
+        if (!d.juryAssigned) revert JuryNotAssigned();
+        if (block.timestamp > d.commitDeadline) revert VotingClosed();
+        if (!_isSelectedJuror(d, msg.sender)) revert NotSelectedAsJuror();
+        if (d.commits[msg.sender] != bytes32(0)) revert AlreadyVoted();
+
+        d.commits[msg.sender] = commitHash;
+        emit VoteCommitted(disputeId, msg.sender);
+    }
+
+    function revealVote(uint256 disputeId, bool supportAuthor, bytes32 secretSalt) external {
+        Dispute storage d = disputes[disputeId];
+        if (d.status != DisputeStatus.OPEN) revert DisputeNotOpen();
+        if (!d.juryAssigned) revert JuryNotAssigned();
+        if (block.timestamp <= d.commitDeadline) revert DisputeWindowOpen();
+        if (block.timestamp > d.revealDeadline) revert VotingClosed();
+        if (!_isSelectedJuror(d, msg.sender)) revert NotSelectedAsJuror();
+        if (d.revealed[msg.sender]) revert AlreadyRevealed();
+
+        bytes32 expectedHash = keccak256(abi.encodePacked(supportAuthor, secretSalt, disputeId, msg.sender));
+        if (d.commits[msg.sender] != expectedHash) revert InvalidReveal();
+
+        d.revealed[msg.sender] = true;
+        if (supportAuthor) d.votesForAuthor++;
+        else d.votesForValidator++;
+        emit VoteRevealed(disputeId, msg.sender, supportAuthor);
+    }
+
+    function resolveDispute(uint256 disputeId) external nonReentrant {
+        Dispute storage d = disputes[disputeId];
+        if (d.status != DisputeStatus.OPEN) revert DisputeNotOpen();
+        if (!d.juryAssigned) revert JuryNotAssigned();
+        if (block.timestamp <= d.revealDeadline) revert DisputeWindowOpen();
+
+        Work storage w = works[d.workId];
+        if (w.status != WorkStatusV6.DISPUTED) revert InvalidStatus();
+        Project memory p = projects[w.projectId];
+
+        uint256 totalVotes = d.votesForAuthor + d.votesForValidator;
+
+        uint256 winnerHalf = (d.deposit * WINNER_SHARE_BPS) / 10_000;
+        uint256 jurorPool = (d.deposit * JUROR_REWARD_BPS) / 10_000;
+        uint256 protocolPool = d.deposit - winnerHalf - jurorPool;
+        uint256 rewardPerJuror = jurorPool / JURY_SIZE;
+        uint256 jurorRewardsPaid;
+
+        for (uint256 i = 0; i < JURY_SIZE; i++) {
+            address juror = d.jury[i];
+
+            uint256 locked = lockedStakes[juror];
+            if (locked < JUROR_STAKE) revert StakeAccountingError();
+            lockedStakes[juror] = locked - JUROR_STAKE;
+
+            if (!d.revealed[juror]) {
+                // Не раскрыл голос — стейк уходит протоколу, арбитр удаляется
+                uint256 stake = jurorStake[juror];
+                jurorStake[juror] = 0;
+                isJuror[juror] = false;
+                _removeJuror(juror);
+                _credit(owner(), stake);
+                emit JurorSlashed(juror, stake);
+            } else {
+                jurorRewardsPaid += rewardPerJuror;
+                _credit(juror, rewardPerJuror);
+            }
+        }
+
+        // Остаток пула жюри (округление/слэш) уходит протоколу
+        uint256 unallocated = jurorPool - jurorRewardsPaid;
+        uint256 protocolShare = protocolPool + unallocated;
+
+        // Меньше 2 голосов или ничья 1-1 — решение не принято
+        if (totalVotes < 2 || d.votesForAuthor == d.votesForValidator) {
+            d.status = DisputeStatus.CANCELLED;
+            _credit(d.initiator, winnerHalf);
+            _credit(owner(), protocolShare);
+
+            if (d.priorStatus == WorkStatusV6.APPROVED_PENDING) {
+                if (w.escrow > 0) {
+                    // Одобрение остаётся в силе, escrow выплачивается автору
+                    _releaseEscrow(d.workId);
+                } else {
+                    // Минт не удался: фиксируем отложенную награду
+                    w.status = WorkStatusV6.APPROVED;
+                    pendingReward[d.workId] = p.reward;
+                    _grantApprovalRep(d.workId);
+                    emit RewardDeferred(d.workId, w.author, p.reward);
+                }
+            } else {
+                w.status = WorkStatusV6.REJECTED;
+            }
+
+            disputeResolved[d.workId] = true;
+            emit DisputeResolved(disputeId, DisputeStatus.CANCELLED, d.votesForAuthor, d.votesForValidator);
+            return;
+        }
+
+        bool authorWins = d.votesForAuthor > d.votesForValidator;
+
+        if (authorWins) {
+            d.status = DisputeStatus.RESOLVED_AUTHOR;
+            _slashHalf(w.validatorOf);
+            _credit(w.author, winnerHalf);
+            _credit(owner(), protocolShare);
+
+            if (w.escrow > 0) {
+                _releaseEscrow(d.workId);
+            } else {
+                // Работа была REJECTED: минт награды и выплата автору (фикс H-4).
+                // При сбое минта спор всё равно закрывается, а награда
+                // откладывается до claimReward() — стейки жюри не запираются.
+                _mintAndPayAuthor(d.workId, p.reward);
+            }
+        } else {
+            d.status = DisputeStatus.RESOLVED_VALIDATOR;
+            w.status = WorkStatusV6.REJECTED;
+            _slashHalf(w.author);
+
+            uint256 amount = w.escrow;
+            if (amount > 0) {
+                w.escrow = 0;
+                // Pull вместо transfer: пауза/blacklist токена не блокирует спор
+                _creditToken(owner(), amount);
+                emit TreasuryPaid(d.workId, amount);
+            }
+
+            _credit(p.owner, winnerHalf);
+            _credit(owner(), protocolShare);
+        }
+
+        disputeResolved[d.workId] = true;
+        emit DisputeResolved(disputeId, d.status, d.votesForAuthor, d.votesForValidator);
+    }
+
+    // =====================================================================
+    // ПОВТОРНЫЙ МИНТ
+    // =====================================================================
+    /// @notice Повторяет минт награды, если он не удался при валидации.
+    /// @dev Разрешён только для APPROVED_PENDING без escrow. Для APPROVED
+    ///      повторный минт запрещён, иначе токены зависнут без пути выплаты.
+    function retryMint(uint256 workId) external nonReentrant {
+        if (!mintFailed[workId]) revert NothingToRetry();
+
+        Work storage w = works[workId];
+        if (w.status != WorkStatusV6.APPROVED_PENDING) revert InvalidStatus();
+        if (w.escrow != 0) revert InvalidStatus();
+
+        Project memory p = projects[w.projectId];
+        mintFailed[workId] = false;
+
+        bool success = _mintToEscrow(workId, p.reward);
+        if (!success) {
+            mintFailed[workId] = true;
+            emit MintRetried(workId, false);
+            return;
+        }
+
+        w.escrow = p.reward;
+        emit MintRetried(workId, true);
+    }
+
+    /// @notice Закрывает работу, у которой минт награды не удался и не
+    ///         восстановился до конца окна спора.
+    /// @dev Переводит работу в APPROVED и фиксирует награду в pendingReward.
+    ///      Выплата произойдёт через claimReward(), когда минт станет возможен.
+    ///      Репутация начисляется здесь же — ровно один раз.
+    function settleFailedMint(uint256 workId) external nonReentrant {
+        Work storage w = works[workId];
+        if (w.status != WorkStatusV6.APPROVED_PENDING) revert InvalidStatus();
+        if (!mintFailed[workId]) revert MintNotFailed();
+        if (w.escrow != 0) revert InvalidStatus();
+        if (block.timestamp <= workDisputeWindowEnd[workId]) revert DisputeWindowOpen();
+        if (disputeResolved[workId]) revert InvalidStatus();
+
+        Project memory p = projects[w.projectId];
+
+        w.status = WorkStatusV6.APPROVED;
+        pendingReward[workId] = p.reward;
+
+        _grantApprovalRep(workId);
+
+        emit RewardDeferred(workId, w.author, p.reward);
+    }
+
+    /// @notice Выплата отложенной награды после сбоя минта при разрешении спора.
+    /// @dev Вызывать может любой (keeper), средства всегда идут автору.
+    ///      При повторном сбое минта транзакция ревертится, награда остаётся
+    ///      в pendingReward — можно попробовать снова позже.
+    function claimReward(uint256 workId) external nonReentrant {
+        uint256 amount = pendingReward[workId];
+        if (amount == 0) revert NothingToWithdraw();
+
+        Work storage w = works[workId];
+        if (w.status != WorkStatusV6.APPROVED) revert InvalidStatus();
+        if (rewardPaid[workId]) revert InvalidStatus();
+
+        // CEI: при реверте ниже состояние откатится и pendingReward восстановится
+        pendingReward[workId] = 0;
+
+        if (!_mintToEscrow(workId, amount)) revert MintFailedRevert();
+
+        mintFailed[workId] = false;
+        w.escrow = amount;
+        _releaseEscrow(workId);
+    }
+
+    // =====================================================================
+    // ВНУТРЕННИЕ
+    // =====================================================================
+    function _isSelectedJuror(Dispute storage d, address who) internal view returns (bool) {
+        return who == d.jury[0] || who == d.jury[1] || who == d.jury[2];
+    }
+
+    /// @dev Стороны спора и аффилированные с проектом лица не могут быть жюри.
+    function _isStakeholder(address candidate, Work storage w, Project memory p, address initiator)
+        internal
+        view
+        returns (bool)
+    {
+        if (candidate == w.author) return true;
+        if (candidate == p.owner) return true;
+        if (candidate == w.validatorOf) return true;
+        if (candidate == initiator) return true;
+        if (candidate == owner()) return true;
+        if (isValidator[w.projectId][candidate]) return true;
+        return false;
+    }
+
+    /// @dev Минт в escrow с проверкой фактически полученного количества.
+    ///      При сбое выставляет mintFailed и возвращает false (без revert).
+    function _mintToEscrow(uint256 workId, uint256 amount) internal returns (bool) {
+        if (amount == 0) return true;
+
+        if (totalMinted + amount > MAX_TOTAL_SUPPLY) {
+            mintFailed[workId] = true;
+            emit MintFailed(workId, bytes("MAX_TOTAL_SUPPLY"));
+            return false;
+        }
+
+        uint256 balanceBefore = workToken.balanceOf(address(this));
+
+        try workToken.mint(address(this), amount) {
+            uint256 received = workToken.balanceOf(address(this)) - balanceBefore;
+            if (received != amount) {
+                // Токен вернул false/выпустил меньше — не считаем минт успешным,
+                // но выпущенное учитываем и выводим протоколу.
+                mintFailed[workId] = true;
+                if (received > 0) {
+                    totalMinted += received;
+                    _creditToken(owner(), received);
+                }
+                emit MintFailed(workId, bytes("MINT_AMOUNT_MISMATCH"));
+                return false;
+            }
+        } catch (bytes memory reason) {
+            mintFailed[workId] = true;
+            emit MintFailed(workId, reason);
+            return false;
+        }
+
+        totalMinted += amount;
+        return true;
+    }
+
+    /// @dev Минт награды по выигранному спору для REJECTED-работы.
+    ///      Если минт невозможен, спор НЕ блокируется: награда откладывается
+    ///      в pendingReward и выплачивается позже через claimReward().
+    function _mintAndPayAuthor(uint256 workId, uint256 amount) internal {
+        if (rewardPaid[workId]) return;
+        if (amount == 0) revert InvalidStatus();
+
+        if (!_mintToEscrow(workId, amount)) {
+            pendingReward[workId] = amount;
+            works[workId].status = WorkStatusV6.APPROVED;
+            _grantApprovalRep(workId);
+            emit RewardDeferred(workId, works[workId].author, amount);
+            return;
+        }
+
+        mintFailed[workId] = false;
+        works[workId].escrow = amount;
+        _grantApprovalRep(workId);
+        _releaseEscrow(workId);
+    }
+
+    /// @dev Выплата escrow автору и комиссии протоколу по pull-схеме.
+    function _releaseEscrow(uint256 workId) internal {
+        Work storage w = works[workId];
+        Project memory p = projects[w.projectId];
+
+        uint256 amount = w.escrow;
+        if (amount == 0) revert InvalidStatus();
+
+        w.escrow = 0;
+        w.status = WorkStatusV6.APPROVED;
+        rewardPaid[workId] = true;
+
+        uint256 fee = (amount * p.feeBps) / 10_000;
+        uint256 payout = amount - fee;
+
+        _creditToken(w.author, payout);
+        if (fee > 0) _creditToken(owner(), fee);
+
+        emit WorkFinalized(workId, w.author, payout, fee);
+        emit RewardPaid(workId, w.author, payout, fee);
+    }
+
+    function _slashHalf(address user) internal {
+        uint256 r = rep[user];
+        uint256 amount = r / 2;
+        if (amount == 0) return;
+        rep[user] = r - amount;
+        emit RepSlashed(user, amount);
+    }
+
+    /// @dev Одобрение работы: +30 автору и +1 валидатору, ровно один раз.
+    function _grantApprovalRep(uint256 workId) internal {
+        if (repGranted[workId]) return;
+        repGranted[workId] = true;
+
+        Work storage w = works[workId];
+        rep[w.author] += REP_AUTHOR_OK;
+        if (w.validatorOf != address(0)) rep[w.validatorOf] += REP_VALIDATOR_OK;
+    }
+
+    function _credit(address to, uint256 amount) internal {
+        if (amount == 0) return;
+        if (to == address(0)) revert ZeroAddress();
+        pendingWithdrawals[to] += amount;
+    }
+
+    function _creditToken(address to, uint256 amount) internal {
+        if (amount == 0) return;
+        if (to == address(0)) revert ZeroAddress();
+        pendingTokenWithdrawals[to] += amount;
+    }
+
+    // =====================================================================
+    // ВЫВОД СРЕДСТВ (PULL)
+    // =====================================================================
+    function withdraw() external nonReentrant {
+        uint256 amount = pendingWithdrawals[msg.sender];
+        if (amount == 0) revert NothingToWithdraw();
+
+        pendingWithdrawals[msg.sender] = 0;
+        (bool ok,) = msg.sender.call{value: amount}("");
+        if (!ok) revert TransferFailed();
+
+        emit Withdrawn(msg.sender, amount);
+    }
+
+    function withdrawToken() external nonReentrant {
+        uint256 amount = pendingTokenWithdrawals[msg.sender];
+        if (amount == 0) revert NothingToWithdraw();
+
+        pendingTokenWithdrawals[msg.sender] = 0;
+        workToken.safeTransfer(msg.sender, amount);
+
+        emit TokenWithdrawn(msg.sender, amount);
+    }
+
+    // =====================================================================
+    // VIEW
+    // =====================================================================
+    function juryPoolSize() external view returns (uint256) {
+        return activeJurors.length;
+    }
+
+    /// @notice Депозит спора для проекта: 0.5% от награды в пределах min/max.
+    function disputeDeposit(uint256 projectId) public view returns (uint256) {
+        uint256 scaled = (projects[projectId].reward * DISPUTE_DEPOSIT_BPS) / 10_000;
+        if (scaled < MIN_DISPUTE_DEPOSIT) return MIN_DISPUTE_DEPOSIT;
+        if (scaled > MAX_DISPUTE_DEPOSIT) return MAX_DISPUTE_DEPOSIT;
+        return scaled;
+    }
+
+    function getJury(uint256 disputeId) external view returns (address[JURY_SIZE] memory) {
+        return disputes[disputeId].jury;
+    }
+
+    function disputeSeedBlock(uint256 disputeId) external view returns (uint256) {
+        return disputes[disputeId].seedBlock;
+    }
+
+    // =====================================================================
+    // АДМИНИСТРИРОВАНИЕ
+    // =====================================================================
+    /// @dev Отказ от владения запрещён: owner() получает комиссии, escrow
+    ///      проигравшей стороны и слэши, поэтому нулевой адрес недопустим.
+    function renounceOwnership() public override {
+        revert CannotRenounceOwnership();
+    }
+
+    receive() external payable {}
+}
