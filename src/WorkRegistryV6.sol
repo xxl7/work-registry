@@ -317,10 +317,14 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
 
     function executeRepGrant(address user) external nonReentrant {
         RepGrant memory grant = pendingRepGrants[user];
-        if (grant.amount == 0) revert NothingToRetry();
+        // Активной очереди нет: либо её никогда не было, либо она уже
+        // исполнена/отменена (delete обнуляет и amount, и eta).
+        if (grant.eta == 0 || grant.amount == 0) revert NothingToRetry();
         if (block.timestamp < grant.eta) revert TimelockNotReady();
 
         delete pendingRepGrants[user];
+        // Именно += : rep, начисленная за работы через validateWork,
+        // должна сохраниться, а не быть перезаписана.
         rep[user] += grant.amount;
         emit RepGranted(user, grant.amount);
     }

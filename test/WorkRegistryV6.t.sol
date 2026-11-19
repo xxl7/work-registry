@@ -537,6 +537,42 @@ contract WorkRegistryV6Test is Test {
         registry.executeRepGrant(user);
     }
 
+    function test_ExecuteRepGrantAddsToExisting() public {
+        // author получает 30 rep за одобренную работу (validateWork)
+        uint256 pid = _project();
+        uint256 wid = _work(pid);
+
+        vm.prank(validator);
+        registry.validateWork(wid, 0, 0, true);
+        assertEq(registry.rep(author), 30, "rep from work");
+
+        // Очередь на 50 rep не должна перезаписать эти 30
+        registry.queueRepGrant(author, 50);
+        vm.warp(block.timestamp + registry.REP_GRANT_DELAY() + 1);
+        registry.executeRepGrant(author);
+
+        assertEq(registry.rep(author), 80, "30 + 50 = 80, not 50");
+    }
+
+    function test_ExecuteRepGrantRevertsWithoutQueue() public {
+        address user = address(0x7777);
+
+        // Очереди нет вообще
+        vm.expectRevert(WorkRegistryV6.NothingToRetry.selector);
+        registry.executeRepGrant(user);
+
+        // Очередь исполнена один раз
+        registry.queueRepGrant(user, 10);
+        vm.warp(block.timestamp + registry.REP_GRANT_DELAY() + 1);
+        registry.executeRepGrant(user);
+        assertEq(registry.rep(user), 10, "first execution");
+
+        // Повторный вызов без новой очереди — реверт, rep не меняется
+        vm.expectRevert(WorkRegistryV6.NothingToRetry.selector);
+        registry.executeRepGrant(user);
+        assertEq(registry.rep(user), 10, "rep unchanged");
+    }
+
     // ------------------------------------------------------------------
     // Pull-выплаты ERC20
     // ------------------------------------------------------------------
