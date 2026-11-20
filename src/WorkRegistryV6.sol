@@ -113,6 +113,10 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     mapping(uint256 => mapping(address => bool)) public isValidator;
     /// @dev Репутация за одобрение работы начислена ровно один раз.
     mapping(uint256 => bool) public repGranted;
+    /// @dev Сколько раз для работы фактически начислялся approval-rep.
+    ///      Только для наблюдаемости/инварианта: в логике не участвует,
+    ///      всегда 0 или 1.
+    mapping(uint256 => uint8) public repGrantCount;
 
     struct RepGrant {
         uint256 amount;
@@ -167,6 +171,9 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     /// @dev Стейк, зарезервированный под конкретный активный спор.
     ///      Один арбитр может участвовать только в одном споре одновременно.
     mapping(address => uint256) public lockedStakes;
+    /// @dev Сумма всех lockedStakes. Держится равной сумме по арбитрам;
+    ///      проверяется инвариантом invariant_LockedStakesAccounting.
+    uint256 public totalLockedStakes;
 
     mapping(uint256 => bool) public mintFailed;
     mapping(uint256 => bool) public disputeResolved;
@@ -542,6 +549,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
 
             d.jury[i] = chosen;
             lockedStakes[chosen] = JUROR_STAKE;
+            totalLockedStakes += JUROR_STAKE;
         }
 
         d.juryAssigned = true;
@@ -626,6 +634,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
             uint256 locked = lockedStakes[juror];
             if (locked < JUROR_STAKE) revert StakeAccountingError();
             lockedStakes[juror] = locked - JUROR_STAKE;
+            totalLockedStakes -= JUROR_STAKE;
 
             if (!d.revealed[juror]) {
                 // Не раскрыл голос — стейк уходит протоколу, арбитр удаляется
@@ -906,6 +915,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     function _grantApprovalRep(uint256 workId) internal {
         if (repGranted[workId]) return;
         repGranted[workId] = true;
+        repGrantCount[workId] += 1;
 
         Work storage w = works[workId];
         rep[w.author] += REP_AUTHOR_OK;
@@ -1011,6 +1021,22 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
 
     function disputeSeedBlock(uint256 disputeId) external view returns (uint256) {
         return disputes[disputeId].seedBlock;
+    }
+
+    /// @notice Компактное состояние спора для интеграций и инвариант-тестов.
+    function disputeState(uint256 disputeId)
+        external
+        view
+        returns (
+            DisputeStatus status,
+            bool juryAssigned,
+            uint256 seedBlock,
+            uint256 commitDeadline,
+            uint256 revealDeadline
+        )
+    {
+        Dispute storage d = disputes[disputeId];
+        return (d.status, d.juryAssigned, d.seedBlock, d.commitDeadline, d.revealDeadline);
     }
 
     // =====================================================================

@@ -6,4 +6,9 @@ solc = "C:/Users/Gringo/solc-0.8.24.exe"
 # WorkRegistryV6 без оптимизатора превышает лимит EIP-170 (24 576 байт).
 optimizer = true
 optimizer_runs = 200
+# Инвариант-тесты: 1000 последовательностей, глубина 100 вызовов.
+[invariant]
+runs = 1000
+depth = 100
+fail_on_revert = false
 # See more config options https://github.com/foundry-rs/foundry/blob/master/crates/config/README.md#all-options

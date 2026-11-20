@@ -1,0 +1,601 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.24;
+
+import {Test} from "forge-std/Test.sol";
+import {Vm} from "forge-std/Vm.sol";
+import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import {WorkRegistryV6} from "../../src/WorkRegistryV6.sol";
+import {WorkToken} from "../../src/WorkToken.sol";
+
+/// @dev Токен с паузой: проверяем, что сбой минта (pause) не блокирует спор.
+contract PausableMintToken is ERC20 {
+    bool public paused;
+    address public minter;
+
+    constructor() ERC20("Pausable", "PAUSE") {
+        minter = msg.sender;
+    }
+
+    function setPaused(bool p) external {
+        paused = p;
+    }
+
+    function setMinter(address m) external {
+        minter = m;
+    }
+
+    function mint(address to, uint256 amount) external {
+        require(!paused, "PAUSED");
+        require(msg.sender == minter, "NOT_MINTER");
+        _mint(to, amount);
+    }
+}
+
+/// @dev Handler для инвариант-фаззинга. Все вызовы реестра идут через него,
+///      поэтому Foundry не трогает контракт напрямую и не обходит проверки.
+contract WorkRegistryHandler {
+    Vm private constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    WorkRegistryV6 public immutable registry;
+    address public immutable projectOwner;
+    address public immutable author;
+    address public immutable validator;
+    address[4] public jurors;
+    uint256 public immutable projectId;
+    uint256 public immutable workDeposit;
+    uint16 public immutable feeBps;
+
+    uint256 public constant MAX_WORKS = 6;
+    uint256 public constant MAX_DISPUTES = 6;
+
+    uint256[] public workIds;
+    uint256[] public disputeIds;
+
+    /// @dev Нарушение учёта claimReward, замеченное в handler-вызове.
+    ///      Проверяется инвариантом invariant_PendingRewardNotLost.
+    bool public claimViolation;
+
+    constructor(
+        WorkRegistryV6 _registry,
+        address _projectOwner,
+        address _author,
+        address _validator,
+        address[4] memory _jurors,
+        uint256 _projectId,
+        uint256 _workDeposit,
+        uint16 _feeBps
+    ) {
+        registry = _registry;
+        projectOwner = _projectOwner;
+        author = _author;
+        validator = _validator;
+        projectId = _projectId;
+        workDeposit = _workDeposit;
+        feeBps = _feeBps;
+        jurors = _jurors;
+
+        vm.deal(_projectOwner, 1000 ether);
+        vm.deal(_author, 1000 ether);
+        for (uint256 i = 0; i < 4; i++) {
+            vm.deal(_jurors[i], 10 ether);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Действия
+    // ------------------------------------------------------------------
+    function submitWork(uint256 seed) external {
+        if (workIds.length >= MAX_WORKS) return;
+
+        vm.prank(author);
+        try registry.submitWork{value: workDeposit}(projectId, "ipfs://work", uint8(seed % 3)) returns (
+            uint256 wid
+        ) {
+            workIds.push(wid);
+        } catch {}
+
+        _progressAll();
+    }
+
+    function validateWork(uint256 workSeed, bool approve) external {
+        (bool ok, uint256 wid) = _workAt(workSeed);
+        if (!ok) return;
+        (, WorkRegistryV6.WorkStatusV6 st) = _workState(wid);
+        if (st != WorkRegistryV6.WorkStatusV6.PENDING) return;
+
+        vm.prank(validator);
+        try registry.validateWork(wid, 0, 0, approve) {} catch {}
+
+        _progressAll();
+    }
+
+    function openDispute(uint256 workSeed) external {
+        if (disputeIds.length >= MAX_DISPUTES) return;
+
+        (bool ok, uint256 wid) = _workAt(workSeed);
+        if (!ok) return;
+
+        (address wAuthor, WorkRegistryV6.WorkStatusV6 st) = _workState(wid);
+        uint256 dep = registry.disputeDeposit(projectId);
+
+        if (st == WorkRegistryV6.WorkStatusV6.REJECTED) {
+            vm.prank(wAuthor);
+            try registry.openDispute{value: dep}(wid, "reason") returns (uint256 did) {
+                disputeIds.push(did);
+            } catch {}
+        } else if (st == WorkRegistryV6.WorkStatusV6.APPROVED_PENDING) {
+            if (block.timestamp <= registry.workDisputeWindowEnd(wid)) {
+                vm.prank(projectOwner);
+                try registry.openDispute{value: dep}(wid, "reason") returns (uint256 did) {
+                    disputeIds.push(did);
+                } catch {}
+            }
+        }
+
+        _progressAll();
+    }
+
+    function assignJury(uint256 disputeSeed) external {
+        (bool ok, uint256 did) = _disputeAt(disputeSeed);
+        if (!ok) return;
+
+        (WorkRegistryV6.DisputeStatus st, bool assigned, , , ) = registry.disputeState(did);
+        if (st != WorkRegistryV6.DisputeStatus.OPEN || assigned) return;
+
+        uint256 sb = registry.disputeSeedBlock(did);
+        // blockhash доступен только для прошлых 256 блоков: при необходимости
+        // возвращаемся в окно seed-блока.
+        if (block.number <= sb || block.number > sb + registry.SEED_WINDOW()) {
+            vm.roll(sb + 1);
+        }
+        vm.setBlockhash(sb, keccak256(abi.encodePacked("seed", did)));
+
+        try registry.assignJury(did) {} catch {}
+
+        _progressAll();
+    }
+
+    function vote(uint256 disputeSeed, bool supportAuthor) external {
+        (bool ok, uint256 did) = _disputeAt(disputeSeed);
+        if (!ok) return;
+
+        (
+            WorkRegistryV6.DisputeStatus st,
+            bool assigned,
+            ,
+            uint256 commitDeadline,
+            uint256 revealDeadline
+        ) = registry.disputeState(did);
+        if (st != WorkRegistryV6.DisputeStatus.OPEN || !assigned) return;
+        if (block.timestamp > commitDeadline) return;
+
+        address[3] memory jury = registry.getJury(did);
+        bytes32 salt = keccak256(abi.encodePacked("salt", did));
+
+        for (uint256 i = 0; i < 3; i++) {
+            vm.prank(jury[i]);
+            try registry.commitVote(did, keccak256(abi.encodePacked(supportAuthor, salt, did, jury[i]))) {}
+            catch {}
+        }
+
+        vm.warp(commitDeadline + 1);
+
+        for (uint256 i = 0; i < 3; i++) {
+            vm.prank(jury[i]);
+            try registry.revealVote(did, supportAuthor, salt) {} catch {}
+        }
+
+        vm.warp(revealDeadline + 1);
+
+        _progressAll();
+    }
+
+    function resolveDispute(uint256 disputeSeed) external {
+        (bool ok, uint256 did) = _disputeAt(disputeSeed);
+        if (!ok) return;
+
+        (WorkRegistryV6.DisputeStatus st, bool assigned, , , uint256 revealDeadline) = registry.disputeState(did);
+        if (st != WorkRegistryV6.DisputeStatus.OPEN || !assigned) return;
+
+        if (block.timestamp <= revealDeadline) vm.warp(revealDeadline + 1);
+        try registry.resolveDispute(did) {} catch {}
+
+        _progressAll();
+    }
+
+    function cancelDispute(uint256 disputeSeed) external {
+        (bool ok, uint256 did) = _disputeAt(disputeSeed);
+        if (!ok) return;
+
+        (WorkRegistryV6.DisputeStatus st, bool assigned, , , ) = registry.disputeState(did);
+        if (st != WorkRegistryV6.DisputeStatus.OPEN || assigned) return;
+
+        uint256 unlock = registry.disputeSeedBlock(did) + registry.SEED_WINDOW();
+        if (block.number <= unlock) vm.roll(unlock + 1);
+
+        try registry.cancelDispute(did) {} catch {}
+
+        _progressAll();
+    }
+
+    function leaveJuror(uint256 seed) external {
+        address j = jurors[seed % 4];
+        vm.prank(j);
+        try registry.leaveJuror() {} catch {}
+        _progressAll();
+    }
+
+    function becomeJuror(uint256 seed) external {
+        address j = jurors[seed % 4];
+        uint256 stake = registry.JUROR_STAKE();
+        vm.prank(j);
+        try registry.becomeJuror{value: stake}() {} catch {}
+        _progressAll();
+    }
+
+    function claimReward(uint256 workSeed) external {
+        (bool ok, uint256 wid) = _workAt(workSeed);
+        if (!ok) return;
+
+        uint256 before = registry.pendingReward(wid);
+        (address wAuthor, ) = _workState(wid);
+        uint256 paidBefore = registry.pendingTokenWithdrawals(wAuthor);
+
+        try registry.claimReward(wid) {
+            uint256 fee = (before * feeBps) / 10_000;
+            if (
+                registry.pendingReward(wid) != 0 || !registry.rewardPaid(wid)
+                    || registry.pendingTokenWithdrawals(wAuthor) != paidBefore + before - fee
+            ) {
+                claimViolation = true;
+            }
+        } catch {
+            if (registry.pendingReward(wid) != before) claimViolation = true;
+        }
+
+        _progressAll();
+    }
+
+    function settleFailedMint(uint256 workSeed) external {
+        (bool ok, uint256 wid) = _workAt(workSeed);
+        if (!ok) return;
+
+        (, WorkRegistryV6.WorkStatusV6 st) = _workState(wid);
+        if (st != WorkRegistryV6.WorkStatusV6.APPROVED_PENDING) return;
+        if (!registry.mintFailed(wid)) return;
+
+        uint256 end = registry.workDisputeWindowEnd(wid);
+        if (block.timestamp <= end) vm.warp(end + 1);
+
+        try registry.settleFailedMint(wid) {} catch {}
+        _progressAll();
+    }
+
+    function retryMint(uint256 workSeed) external {
+        (bool ok, uint256 wid) = _workAt(workSeed);
+        if (!ok) return;
+        if (!registry.mintFailed(wid)) return;
+
+        try registry.retryMint(wid) {} catch {}
+        _progressAll();
+    }
+
+    // ------------------------------------------------------------------
+    // Внутреннее
+    // ------------------------------------------------------------------
+    /// @dev Любой спор, у которого истёк срок, должен становиться терминальным.
+    ///      Если resolve/cancel ревертит, спор останется OPEN и инвариант
+    ///      invariant_DisputeTerminal это поймает.
+    function _progressAll() internal {
+        for (uint256 i = 0; i < disputeIds.length; i++) {
+            uint256 did = disputeIds[i];
+            (WorkRegistryV6.DisputeStatus st, bool assigned, , , uint256 revealDeadline) =
+                registry.disputeState(did);
+            if (st != WorkRegistryV6.DisputeStatus.OPEN) continue;
+
+            if (assigned) {
+                if (block.timestamp > revealDeadline) {
+                    try registry.resolveDispute(did) {} catch {}
+                }
+            } else {
+                uint256 sb = registry.disputeSeedBlock(did);
+                if (block.number > sb + registry.SEED_WINDOW()) {
+                    try registry.cancelDispute(did) {} catch {}
+                }
+            }
+        }
+    }
+
+    function _workAt(uint256 seed) internal view returns (bool ok, uint256 wid) {
+        if (workIds.length == 0) return (false, 0);
+        return (true, workIds[seed % workIds.length]);
+    }
+
+    function _disputeAt(uint256 seed) internal view returns (bool ok, uint256 did) {
+        if (disputeIds.length == 0) return (false, 0);
+        return (true, disputeIds[seed % disputeIds.length]);
+    }
+
+    function _workState(uint256 wid)
+        internal
+        view
+        returns (address wAuthor, WorkRegistryV6.WorkStatusV6 st)
+    {
+        (, wAuthor, , , st, , , ) = registry.works(wid);
+    }
+
+    // ------------------------------------------------------------------
+    // Виды для инвариантов
+    // ------------------------------------------------------------------
+    function workCount() external view returns (uint256) {
+        return workIds.length;
+    }
+
+    function disputeCount() external view returns (uint256) {
+        return disputeIds.length;
+    }
+
+    function workIdAt(uint256 i) external view returns (uint256) {
+        return workIds[i];
+    }
+
+    function disputeIdAt(uint256 i) external view returns (uint256) {
+        return disputeIds[i];
+    }
+}
+
+contract WorkRegistryInvariantsTest is Test {
+    WorkToken token;
+    WorkRegistryV6 registry;
+    WorkRegistryHandler handler;
+
+    address projectOwner = address(0xA11CE);
+    address author = address(0xB0B);
+    address validator = address(0xCA401);
+    address j1 = address(0x1111);
+    address j2 = address(0x2222);
+    address j3 = address(0x3333);
+    address j4 = address(0x4444);
+
+    uint256 constant REWARD = 100 ether;
+    uint256 constant WORK_DEPOSIT = 0.001 ether;
+    uint16 constant FEE_BPS = 200;
+    uint256 projectId;
+
+    function setUp() public {
+        token = new WorkToken(address(this));
+        registry = new WorkRegistryV6(address(token), address(this));
+        token.grantRole(token.MINTER_ROLE(), address(registry));
+
+        registry.queueRepGrant(validator, 100);
+        registry.queueRepGrant(j1, 50);
+        registry.queueRepGrant(j2, 50);
+        registry.queueRepGrant(j3, 50);
+        registry.queueRepGrant(j4, 50);
+        vm.warp(block.timestamp + registry.REP_GRANT_DELAY() + 1);
+        registry.executeRepGrant(validator);
+        registry.executeRepGrant(j1);
+        registry.executeRepGrant(j2);
+        registry.executeRepGrant(j3);
+        registry.executeRepGrant(j4);
+
+        vm.deal(projectOwner, 100 ether);
+        vm.deal(author, 100 ether);
+        vm.deal(j1, 10 ether);
+        vm.deal(j2, 10 ether);
+        vm.deal(j3, 10 ether);
+        vm.deal(j4, 10 ether);
+
+        vm.prank(projectOwner);
+        projectId = registry.registerProject(
+            REWARD, WORK_DEPOSIT, FEE_BPS, WorkRegistryV6.ValidationMode.DELEGATED
+        );
+        vm.prank(projectOwner);
+        registry.addValidator(projectId, validator);
+
+        vm.prank(j1);
+        registry.becomeJuror{value: 0.05 ether}();
+        vm.prank(j2);
+        registry.becomeJuror{value: 0.05 ether}();
+        vm.prank(j3);
+        registry.becomeJuror{value: 0.05 ether}();
+        vm.prank(j4);
+        registry.becomeJuror{value: 0.05 ether}();
+
+        address[4] memory js = [j1, j2, j3, j4];
+        handler = new WorkRegistryHandler(
+            registry, projectOwner, author, validator, js, projectId, WORK_DEPOSIT, FEE_BPS
+        );
+
+        targetContract(address(handler));
+    }
+
+    // ------------------------------------------------------------------
+    // Инварианты
+    // ------------------------------------------------------------------
+    function invariant_LockedStakesAccounting() public view {
+        address[4] memory js = [j1, j2, j3, j4];
+        uint256 sum;
+        for (uint256 i = 0; i < 4; i++) {
+            sum += registry.lockedStakes(js[i]);
+        }
+        assertEq(sum, registry.totalLockedStakes(), "sum(lockedStakes) != totalLockedStakes");
+    }
+
+    function invariant_TotalSupplyCap() public view {
+        assertLe(token.totalSupply(), registry.MAX_TOTAL_SUPPLY(), "totalSupply above MAX_TOTAL_SUPPLY");
+    }
+
+    function invariant_DisputeTerminal() public view {
+        uint256 n = registry.disputeCount();
+        for (uint256 i = 0; i < n; i++) {
+            (WorkRegistryV6.DisputeStatus st, bool assigned, uint256 sb, , uint256 revealDeadline) =
+                registry.disputeState(i);
+            if (st != WorkRegistryV6.DisputeStatus.OPEN) continue;
+
+            if (assigned) {
+                assertLe(block.timestamp, revealDeadline, "expired assigned dispute still OPEN");
+            } else {
+                assertLe(block.number, sb + registry.SEED_WINDOW(), "expired unassigned dispute still OPEN");
+            }
+        }
+    }
+
+    function invariant_PendingRewardNotLost() public view {
+        assertFalse(handler.claimViolation(), "claimReward accounting violation");
+
+        uint256 n = registry.workCount();
+        for (uint256 i = 0; i < n; i++) {
+            uint256 pending = registry.pendingReward(i);
+            if (pending == 0) continue;
+
+            assertFalse(registry.rewardPaid(i), "pending reward already marked paid");
+            (,,,, WorkRegistryV6.WorkStatusV6 st,,,) = registry.works(i);
+            assertEq(
+                uint256(st), uint256(WorkRegistryV6.WorkStatusV6.APPROVED), "pending reward not in APPROVED"
+            );
+            assertLe(pending, registry.MAX_REWARD(), "pending reward above MAX_REWARD");
+        }
+    }
+
+    function invariant_RepGrantedOnce() public view {
+        uint256 n = registry.workCount();
+        for (uint256 i = 0; i < n; i++) {
+            uint8 count = registry.repGrantCount(i);
+            assertLe(count, 1, "approval rep granted more than once");
+            assertEq(registry.repGranted(i), count == 1, "repGranted flag != actual grant count");
+        }
+    }
+}
+
+/// @dev Отдельный контракт для fuzz-теста сбоя минта: каждый запуск
+///      разворачивает свой мир, чтобы менять состояние токена свободно.
+contract WorkRegistryMintFailureFuzzTest is Test {
+    address projectOwner = address(0xA11CE);
+    address author = address(0xB0B);
+    address validator = address(0xCA401);
+    address j1 = address(0x1111);
+    address j2 = address(0x2222);
+    address j3 = address(0x3333);
+    address j4 = address(0x4444);
+
+    uint256 constant REWARD = 100 ether;
+    uint256 constant WORK_DEPOSIT = 0.001 ether;
+    uint16 constant FEE_BPS = 200;
+
+    /// @param mode 0 — минт работает, 1 — отозвана роль, 2 — исчерпан cap,
+    ///             3 — токен на паузе.
+    function testFuzz_ResolveDisputeNeverRevertsOnMintFailure(uint8 mode) public {
+        mode = uint8(bound(mode, 0, 3));
+
+        (WorkRegistryV6 reg, uint256 pid) = _deployWorld(mode);
+
+        uint256 wid;
+        vm.prank(author);
+        wid = reg.submitWork{value: WORK_DEPOSIT}(pid, "ipfs://work", 0);
+
+        vm.prank(validator);
+        reg.validateWork(wid, 0, 0, false); // REJECTED
+
+        uint256 dep = reg.disputeDeposit(pid);
+        vm.prank(author);
+        uint256 did = reg.openDispute{value: dep}(wid, "reason");
+
+        uint256 sb = reg.disputeSeedBlock(did);
+        vm.roll(sb + 1);
+        vm.setBlockhash(sb, keccak256(abi.encodePacked("seed", did)));
+        reg.assignJury(did);
+
+        address[3] memory jury = reg.getJury(did);
+        bytes32 salt = keccak256("salt");
+        for (uint256 i = 0; i < 3; i++) {
+            vm.prank(jury[i]);
+            reg.commitVote(did, keccak256(abi.encodePacked(true, salt, did, jury[i])));
+        }
+        vm.warp(block.timestamp + reg.COMMIT_WINDOW() + 1);
+        for (uint256 i = 0; i < 3; i++) {
+            vm.prank(jury[i]);
+            reg.revealVote(did, true, salt);
+        }
+        vm.warp(block.timestamp + reg.REVEAL_WINDOW() + 1);
+
+        // Главная проверка: решение не ревертит из-за состояния минта.
+        reg.resolveDispute(did);
+
+        (,,,, WorkRegistryV6.WorkStatusV6 st,,,) = reg.works(wid);
+        assertEq(uint256(st), uint256(WorkRegistryV6.WorkStatusV6.APPROVED), "work not APPROVED");
+
+        if (mode == 0) {
+            assertTrue(reg.rewardPaid(wid), "paid when mint works");
+            assertEq(reg.pendingReward(wid), 0, "no deferred reward on success");
+        } else {
+            assertFalse(reg.rewardPaid(wid), "paid despite mint failure");
+            assertEq(reg.pendingReward(wid), REWARD, "reward not deferred");
+        }
+
+        for (uint256 i = 0; i < 3; i++) {
+            assertEq(reg.lockedStakes(jury[i]), 0, "juror stake still locked");
+        }
+        assertEq(reg.totalLockedStakes(), 0, "totalLockedStakes not zero");
+        assertEq(reg.repGrantCount(wid), 1, "approval rep not exactly once");
+    }
+
+    function _deployWorld(uint8 mode) internal returns (WorkRegistryV6 reg, uint256 pid) {
+        if (mode == 3) {
+            PausableMintToken mt = new PausableMintToken();
+            reg = new WorkRegistryV6(address(mt), address(this));
+            mt.setMinter(address(reg));
+            pid = _seedWorld(reg);
+            mt.setPaused(true);
+            return (reg, pid);
+        }
+
+        WorkToken wt = new WorkToken(address(this));
+        reg = new WorkRegistryV6(address(wt), address(this));
+        wt.grantRole(wt.MINTER_ROLE(), address(reg));
+        if (mode == 2) {
+            wt.mint(address(this), wt.MAX_SUPPLY() - wt.totalSupply());
+        }
+        pid = _seedWorld(reg);
+        if (mode == 1) {
+            wt.revokeRole(wt.MINTER_ROLE(), address(reg));
+        }
+    }
+
+    function _seedWorld(WorkRegistryV6 reg) internal returns (uint256 pid) {
+        reg.queueRepGrant(validator, 100);
+        reg.queueRepGrant(j1, 50);
+        reg.queueRepGrant(j2, 50);
+        reg.queueRepGrant(j3, 50);
+        reg.queueRepGrant(j4, 50);
+        vm.warp(block.timestamp + reg.REP_GRANT_DELAY() + 1);
+        reg.executeRepGrant(validator);
+        reg.executeRepGrant(j1);
+        reg.executeRepGrant(j2);
+        reg.executeRepGrant(j3);
+        reg.executeRepGrant(j4);
+
+        vm.deal(projectOwner, 100 ether);
+        vm.deal(author, 100 ether);
+        vm.deal(j1, 10 ether);
+        vm.deal(j2, 10 ether);
+        vm.deal(j3, 10 ether);
+        vm.deal(j4, 10 ether);
+
+        vm.prank(projectOwner);
+        pid = reg.registerProject(
+            REWARD, WORK_DEPOSIT, FEE_BPS, WorkRegistryV6.ValidationMode.DELEGATED
+        );
+        vm.prank(projectOwner);
+        reg.addValidator(pid, validator);
+
+        vm.prank(j1);
+        reg.becomeJuror{value: 0.05 ether}();
+        vm.prank(j2);
+        reg.becomeJuror{value: 0.05 ether}();
+        vm.prank(j3);
+        reg.becomeJuror{value: 0.05 ether}();
+        vm.prank(j4);
+        reg.becomeJuror{value: 0.05 ether}();
+    }
+}
