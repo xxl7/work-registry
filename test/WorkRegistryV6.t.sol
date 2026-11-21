@@ -565,6 +565,31 @@ contract WorkRegistryV6Test is Test {
         registry.executeRepGrant(user);
     }
 
+    function test_QueueRepGrantRevertsWhenActive() public {
+        address user = address(0x8888);
+
+        registry.queueRepGrant(user, 100);
+        (uint256 queued, uint256 eta) = registry.pendingRepGrants(user);
+        assertEq(queued, 100, "first grant queued");
+        assertGt(eta, 0, "eta set");
+
+        // Активную очередь нельзя ни перезаписать, ни просуммировать.
+        vm.expectRevert(WorkRegistryV6.PendingRepGrantExists.selector);
+        registry.queueRepGrant(user, 10);
+        (queued,) = registry.pendingRepGrants(user);
+        assertEq(queued, 100, "queue unchanged after revert");
+
+        // Явная отмена очищает очередь, после чего можно поставить новую.
+        registry.cancelRepGrant(user);
+        (queued,) = registry.pendingRepGrants(user);
+        assertEq(queued, 0, "queue cleared");
+
+        registry.queueRepGrant(user, 10);
+        vm.warp(block.timestamp + registry.REP_GRANT_DELAY() + 1);
+        registry.executeRepGrant(user);
+        assertEq(registry.rep(user), 10, "only new grant executed");
+    }
+
     function test_ExecuteRepGrantAddsToExisting() public {
         // author получает 30 rep за одобренную работу (validateWork)
         uint256 pid = _project();

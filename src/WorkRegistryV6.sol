@@ -195,6 +195,21 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     ///      инвариантом invariant_EthSolvency.
     uint256 public totalPendingEth;
 
+    /// @dev Сумма всех WORK-обязательств перед пользователями:
+    ///      project.rewardEscrow + work.escrow + pendingTokenWithdrawals.
+    ///      Растёт при внешнем пополнении эскроу (registerProject,
+    ///      topUpRewardEscrow) и в _creditToken; уменьшается при
+    ///      withdrawToken и при переводе эскроу в pendingTokenWithdrawals
+    ///      (там _creditToken снова прибавит сумму, поэтому источник
+    ///      вычитается отдельно). Проверяется invariant_TokenSolvency.
+    ///
+    ///      Оговорка: running-sum считает номинальные суммы. При
+    ///      fee-on-transfer/rebasing токене фактический баланс может быть
+    ///      меньше (S-9); stray-токены, наоборот, увеличивают баланс, не
+    ///      создавая обязательств. Инвариант проверяет только
+    ///      balance >= obligations.
+    uint256 public totalTokenObligations;
+
     // =====================================================================
     // СОБЫТИЯ
     // =====================================================================
@@ -265,6 +280,9 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     error JuryAlreadyAssigned();
     error JuryNotAssigned();
     error TimelockNotReady();
+    /// @dev У пользователя уже есть активная (не исполненная и не
+    ///      отменённая) заявка на rep: перезапись запрещена.
+    error PendingRepGrantExists();
     /// @dev Эскроу проекта меньше награды: проект не пополнил резерв.
     error InsufficientRewardEscrow();
 
@@ -305,6 +323,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
             rewardEscrow: reward,
             escrowed: true
         });
+        totalTokenObligations += reward;
         emit RewardEscrowFunded(projectId, reward);
         emit ProjectRegistered(projectId, msg.sender, reward, feeBps, mode);
     }
@@ -320,6 +339,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
 
         workToken.safeTransferFrom(msg.sender, address(this), amount);
         projects[projectId].rewardEscrow += amount;
+        totalTokenObligations += amount;
 
         emit RewardEscrowToppedUp(projectId, amount);
     }
@@ -337,6 +357,9 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         if (!active && p.rewardEscrow > 0) {
             uint256 refund = p.rewardEscrow;
             p.rewardEscrow = 0;
+            // Эскроу уже входил в обязательства; переносим его в
+            // pendingTokenWithdrawals без двойного учёта.
+            totalTokenObligations -= refund;
             _creditToken(p.owner, refund);
             emit RewardEscrowRefunded(projectId, refund);
         }
@@ -360,10 +383,12 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
 
     /// @notice Постановка выдачи репутации в таймлок.
     /// @dev Защита от мгновенного создания валидаторов/арбитров при
-    ///      компрометации ключа owner. Новый вызов перезаписывает очередь.
+    ///      компрометации ключа owner. Активную очередь нельзя перезаписать
+    ///      или просуммировать: сначала cancelRepGrant, затем новый вызов.
     function queueRepGrant(address user, uint256 amount) external onlyOwner {
         if (user == address(0)) revert ZeroAddress();
         if (amount == 0) revert InvalidStatus();
+        if (pendingRepGrants[user].amount != 0) revert PendingRepGrantExists();
 
         uint256 eta = block.timestamp + REP_GRANT_DELAY;
         pendingRepGrants[user] = RepGrant({amount: amount, eta: eta});
@@ -759,6 +784,9 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
             uint256 amount = w.escrow;
             if (amount > 0) {
                 w.escrow = 0;
+                // Эскроу переходит протоколу через pendingTokenWithdrawals:
+                // снимаем из обязательств, _creditToken ниже прибавит снова.
+                totalTokenObligations -= amount;
                 // Pull вместо transfer: пауза/blacklist токена не блокирует спор
                 _creditToken(owner(), amount);
                 emit TreasuryPaid(d.workId, amount);
@@ -869,6 +897,10 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         uint256 fee = (amount * p.feeBps) / 10_000;
         uint256 payout = amount - fee;
 
+        // work.escrow уже входил в обязательства; _creditToken ниже
+        // прибавит payout и fee снова, поэтому снимаем ровно payout + fee.
+        totalTokenObligations -= payout + fee;
+
         _creditToken(w.author, payout);
         if (fee > 0) _creditToken(owner(), fee);
 
@@ -915,6 +947,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         if (amount == 0) return;
         if (to == address(0)) revert ZeroAddress();
         pendingTokenWithdrawals[to] += amount;
+        totalTokenObligations += amount;
     }
 
     // =====================================================================
@@ -937,6 +970,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         if (amount == 0) revert NothingToWithdraw();
 
         pendingTokenWithdrawals[msg.sender] = 0;
+        totalTokenObligations -= amount;
         workToken.safeTransfer(msg.sender, amount);
 
         emit TokenWithdrawn(msg.sender, amount);

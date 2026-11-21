@@ -41,7 +41,7 @@ Owner — единственная привилегированная роль �
 
 | Действие | Ограничение |
 |---|---|
-| `queueRepGrant(user, amount)` | таймлок `REP_GRANT_DELAY = 2 days`; новый вызов **перезаписывает** очередь пользователя |
+| `queueRepGrant(user, amount)` | таймлок `REP_GRANT_DELAY = 2 days`; при активной очереди ревертит `PendingRepGrantExists` (сначала `cancelRepGrant`) |
 | `cancelRepGrant(user)` | мгновенно |
 | `executeRepGrant(user)` | permissionless после eta; начисляет `rep += amount` |
 | получать комиссии, протокольную долю депозита, слэши и escrow проигравшей стороны | через `pendingWithdrawals` / `pendingTokenWithdrawals` |
@@ -268,19 +268,25 @@ breakevenReward                 ≈ 0.1083 ETH (108_333_333_333_333_332 wei)
 **Mainnet — Gate:** пересмотреть min/max и формулу после экономического
 моделирования; рассмотреть возврат депозита при отмене.
 
-### S-5. Централизация owner и перезапись очереди rep — ACCEPTED (testnet)
+### S-5. Централизация owner — ACCEPTED (testnet); перезапись очереди rep — RESOLVED
 
 - owner получает все протокольные доходы и слэши;
-- `queueRepGrant` перезаписывает предыдущую заявку пользователя: если
-  поставить 100, затем 10, исполнится только 10. Это операционный риск,
-  не кража средств;
+- **Перезапись очереди rep устранена (п.9):** `queueRepGrant` ревертит
+  `PendingRepGrantExists`, если у пользователя уже есть активная заявка
+  (`pendingRepGrants[user].amount != 0`). Заявки не перезаписываются и не
+  суммируются; замена — только явный `cancelRepGrant`, затем новый
+  `queueRepGrant`. Тест: `test_QueueRepGrantRevertsWhenActive`. Побочный
+  эффект: owner не может «тихо» подменить заявку, но и не может
+  исправить сумму одним вызовом (нужны два действия; таймлок после
+  новой постановки стартует заново);
 - `renounceOwnership` запрещён, поэтому «уйти в ноль» нельзя — нужен
   осознанный transfer в Safe/Timelock;
-- owner исключён из жюри, но может выдать rep sybil-адресам.
+- owner исключён из жюри, но может выдать rep sybil-адресам (через
+  `queue` → 2 дня → `execute`; `cancelRepGrant` мгновенен).
 
-**Testnet:** принято.
+**Testnet:** принято (риск перезаписи снят; остаётся риск централизации).
 **Mainnet — Gate:** Safe + Timelock, прозрачный процесс выдачи rep,
-мониторинг и, желательно, очередь с nonce вместо перезаписи.
+мониторинг событий `RepGrantQueued`/`RepGrantCancelled`.
 
 ### S-6. Фарминг репутации и sybil-валидаторы — ACCEPTED (testnet)
 
@@ -398,17 +404,56 @@ running-sum `totalPendingEth`: `+=` в `_credit`, `-=` в `withdraw`.
 `address(registry).balance >= totalPendingEth` на 1000 последовательностях
 по 100 вызовов.
 
-Ограничение: инвариант покрывает только ETH-обязательства. Токен-эскроу
-(`project.rewardEscrow` + `work.escrow` + `pendingTokenWithdrawals`)
-отдельного агрегата не имеет, поэтому токен-solvency остаётся предметом
-мониторинга на mainnet. Депозиты работ и stray ETH смешаны с
-обязательствами, но это не нарушает `balance >= totalPendingEth`.
+**Токен-solvency (п.9).** Для WORK добавлен running-sum
+`totalTokenObligations = Σ project.rewardEscrow + Σ work.escrow +
+Σ pendingTokenWithdrawals`:
+
+| Путь | Изменение |
+|---|---|
+| `registerProject` (внесён `reward`) | `+= reward` |
+| `topUpRewardEscrow` | `+= amount` |
+| `_creditToken` (любой перевод в pending) | `+= amount` |
+| `setProjectActive(false)` (эскроу → pending) | `-= refund`, затем `_creditToken` прибавляет снова |
+| `_releaseEscrow` (work.escrow → pending автору/owner) | `-= payout + fee`, затем `_creditToken` прибавляет снова |
+| `resolveDispute`, победа валидатора (work.escrow → pending owner) | `-= amount`, затем `_creditToken` прибавляет снова |
+| `withdrawToken` | `-= amount` |
+
+Переходы «эскроу → pending» нейтральны по сумме (снять и прибавить);
+`validateWork`/`_reserveReward` переносят токены между `rewardEscrow` и
+`work.escrow`, сумма не меняется, поэтому там изменений нет. Инварианты:
+
+- `invariant_TokenSolvency`: `token.balanceOf(registry) >=
+  totalTokenObligations` (боевая гарантия);
+- `invariant_TokenObligationsExact`: в сценариях handler равенство
+  `==` (тестовая проверка точности учёта: stray-токенов и
+  fee-on-transfer в handler нет).
+
+Handler вызывает `withdrawToken` для 7 адресов (включая owner/fee), так
+что проверяются реальные выводы. Мутационная проверка: если убрать
+`-= payout + fee` в `_releaseEscrow`, оба инварианта падают.
+
+Где running-sum может разойтись с балансом:
+
+- **stray-токены** (прямой `transfer` на реестр): баланс > обязательств,
+  `>=` держится, `==` — нет; излишек не привязан ни к кому и **не
+  выводится** (функции rescue нет);
+- **fee-on-transfer / rebasing** (S-9): `rewardEscrow`/`totalTokenObligations`
+  растут на номинал, баланс — на меньшую сумму; `>=` может нарушиться,
+  в этом случае контракт недоплачен. Защиты нет, поддерживается только
+  `WorkToken`;
+- **токен с blacklist/паузой**: баланс не меняется, но `withdrawToken`
+  ревертит — solvency не нарушена, ликвидность пользователя нарушена;
+- fee хранится как обязательство owner до его `withdrawToken`, поэтому
+  не «остаётся в контракте» вне учёта.
+
+ETH-часть: депозиты работ и stray ETH смешаны с обязательствами, но это
+не нарушает `balance >= totalPendingEth`.
 
 ---
 
 ## 5. Инварианты и тесты
 
-`forge test -vvv`: 69 тестов, 0 failed.
+`forge test -vvv`: 70 тестов (8 инвариантов считаются одним тестом-сьютом), 0 failed.
 
 Инварианты (`[invariant] runs = 1000`, `depth = 100`, итого 100 000 вызовов,
 0 reverts, 0 discards):
@@ -421,8 +466,10 @@ running-sum `totalPendingEth`: `+=` в `_credit`, `-=` в `withdraw`.
 | `invariant_PendingRewardNotLost` | `pendingReward` не теряется и не платится дважды |
 | `invariant_RepGrantedOnce` | approval-rep ровно один раз на работу |
 | `invariant_EthSolvency` | `address(registry).balance ≥ totalPendingEth` |
+| `invariant_TokenSolvency` | `WORK.balanceOf(registry) ≥ totalTokenObligations` |
+| `invariant_TokenObligationsExact` | в handler `balanceOf == totalTokenObligations` (точность учёта) |
 
-Handler также вызывает `topUpRewardEscrow`; инварианты
+Handler также вызывает `topUpRewardEscrow`, `withdraw` и `withdrawToken`; инварианты
 `invariant_LockedStakesAccounting` и `invariant_TotalSupplyCap` остаются
 зелёными (пополнение эскроу не влияет на стейки и не минтит токены).
 
@@ -525,6 +572,13 @@ Safe harbor: исследование в рамках testnet и без вред
 
 ## 10. Changelog
 
+- **2026-11-21 — п.9: токен-solvency и запрет перезаписи rep-очереди.**
+  Добавлен `totalTokenObligations` (running-sum эскроу + work.escrow +
+  pendingTokenWithdrawals), инварианты `invariant_TokenSolvency` и
+  `invariant_TokenObligationsExact`, handler-действие `withdrawToken`.
+  `queueRepGrant` ревертит `PendingRepGrantExists` при активной очереди
+  (S-5: перезапись устранена). Runtime `WorkRegistryV6`: 20 223 B
+  (margin 4 353 B).
 - **2026-11-21 — п.8: эскроу наград и ETH-solvency.**
   `registerProject` требует эскроу `reward` в WORK (safeTransferFrom);
   `validateWork(approve)` списывает из `project.rewardEscrow` и не минтит

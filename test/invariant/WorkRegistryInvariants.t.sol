@@ -257,6 +257,20 @@ contract WorkRegistryHandler {
         _progressAll();
     }
 
+    /// @dev Вывод WORK-обязательств: проверяем, что totalTokenObligations
+    ///      уменьшается синхронно с pendingTokenWithdrawals на реальных
+    ///      выводах (включая fee протокола).
+    function withdrawToken(uint256 seed) external {
+        address[7] memory who =
+            [projectOwner, author, jurors[0], jurors[1], jurors[2], jurors[3], registry.owner()];
+        address pick = who[seed % 7];
+
+        vm.prank(pick);
+        try registry.withdrawToken() {} catch {}
+
+        _progressAll();
+    }
+
     // ------------------------------------------------------------------
     // Внутреннее
     // ------------------------------------------------------------------
@@ -448,6 +462,28 @@ contract WorkRegistryInvariantsTest is Test {
             address(registry).balance,
             registry.totalPendingEth(),
             "ETH balance below pending obligations"
+        );
+    }
+
+    /// @dev Токен-solvency: контракт держит WORK не меньше суммы
+    ///      rewardEscrow + work.escrow + pendingTokenWithdrawals.
+    function invariant_TokenSolvency() public view {
+        assertGe(
+            token.balanceOf(address(registry)),
+            registry.totalTokenObligations(),
+            "WORK balance below token obligations"
+        );
+    }
+
+    /// @dev Точность running-sum: в сценариях handler нет stray-токенов и
+    ///      fee-on-transfer, поэтому баланс обязан равняться обязательствам.
+    ///      В проде это равенство не гарантировано (S-9, прямые переводы),
+    ///      гарантируется только >= (invariant_TokenSolvency).
+    function invariant_TokenObligationsExact() public view {
+        assertEq(
+            token.balanceOf(address(registry)),
+            registry.totalTokenObligations(),
+            "running-sum drifted from WORK balance"
         );
     }
 
