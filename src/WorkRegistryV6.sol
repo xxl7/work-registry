@@ -184,6 +184,13 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     /// @dev Отложенная награда: эскроу проекта не хватило при разрешении
     ///      спора. Забирается через claimReward() после topUpRewardEscrow.
     mapping(uint256 => uint256) public pendingReward;
+    /// @dev Сумма pendingReward по всем работам проекта. Растёт, когда
+    ///      награда откладывается, и уменьшается в claimReward. Пока
+    ///      значение > 0, проект нельзя деактивировать: иначе остаток
+    ///      эскроу вернулся бы владельцу, а обязательство перед автором
+    ///      осталось бы без выделенного бэкинга. Проверяется инвариантом
+    ///      invariant_PendingRewardBacked.
+    mapping(uint256 => uint256) public pendingRewardByProject;
 
     /// @dev Историческая метрика минта наград. При эскроу-модели награды
     ///      не минтится, поэтому остаётся 0; MAX_TOTAL_SUPPLY сохранён как
@@ -285,6 +292,9 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     error PendingRepGrantExists();
     /// @dev Эскроу проекта меньше награды: проект не пополнил резерв.
     error InsufficientRewardEscrow();
+    /// @dev У проекта есть отложенные награды (pendingReward): деактивация
+    ///      запрещена, пока автор не забрал их через claimReward.
+    error PendingRewardOutstanding();
 
     constructor(address _workToken, address _owner) Ownable(_owner) {
         if (_workToken == address(0)) revert ZeroAddress();
@@ -352,6 +362,12 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     function setProjectActive(uint256 projectId, bool active) external nonReentrant {
         Project storage p = projects[projectId];
         if (p.owner != msg.sender) revert NotProjectOwner();
+
+        // Деактивация запрещена, пока у проекта есть отложенные награды:
+        // возврат эскроу владельцу оставил бы обязательство перед автором
+        // без бэкинга. Включение (active == true) не блокируется.
+        if (!active && pendingRewardByProject[projectId] > 0) revert PendingRewardOutstanding();
+
         p.active = active;
 
         if (!active && p.rewardEscrow > 0) {
@@ -748,6 +764,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
                     // до пополнения эскроу проекта.
                     w.status = WorkStatusV6.APPROVED;
                     pendingReward[d.workId] = p.reward;
+                    pendingRewardByProject[w.projectId] += p.reward;
                     _grantApprovalRep(d.workId);
                     emit RewardDeferred(d.workId, w.author, p.reward);
                 }
@@ -823,6 +840,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         // CEI: после успешного резервирования обнуляем обязательство и
         // сразу выпускаем escrow автору/протоколу по pull-схеме.
         pendingReward[workId] = 0;
+        pendingRewardByProject[w.projectId] -= amount;
         w.escrow = amount;
         _releaseEscrow(workId);
     }
@@ -871,6 +889,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
 
         if (!_reserveReward(w.projectId, amount)) {
             pendingReward[workId] = amount;
+            pendingRewardByProject[w.projectId] += amount;
             w.status = WorkStatusV6.APPROVED;
             _grantApprovalRep(workId);
             emit RewardDeferred(workId, w.author, amount);

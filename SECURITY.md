@@ -208,6 +208,9 @@ keeper SLA). Без этого mainnet не запускать.
   `project.rewardEscrow`; при нехватке — `InsufficientRewardEscrow`.
 - `topUpRewardEscrow` пополняет резерв; при деактивации остаток
   возвращается владельцу через pull.
+- Если по проекту есть отложенная награда (`pendingReward`), деактивация
+  ревертит `PendingRewardOutstanding`: владелец не может забрать остаток
+  эскроу, пока автор не получит награду через `claimReward`.
 - `totalSupply` не растёт от выплат: инфляция наград устранена; `totalMinted`
   остаётся исторической метрикой и равен 0.
 
@@ -221,6 +224,14 @@ keeper SLA). Без этого mainnet не запускать.
   эскроу проекта — кворума нет (остаточный риск, см. S-6);
 - `depositAmount` может быть 0, `reward` — от 1 wei, проектов может быть
   неограниченно; это anti-spam/gas-вопрос, а не эмиссия.
+
+**Остаточный риск (переформулирован после п.9):** если эскроу проекта уже
+исчерпан, отложенная награда (`pendingReward`) не имеет выделенного
+бэкинга. Деактивация с таким обязательством запрещена
+(`PendingRewardOutstanding`), поэтому владелец не может забрать остаток
+эскроу, не погасив награду; но контракт не принуждает владельца к
+пополнению. Нужен экономический стимул/арбитраж и мониторинг
+`pendingRewardByProject`.
 
 **Testnet:** MITIGATED. Эскроу убирает инфляцию и выравнивает стимулы,
 но не заменяет мультивалидаторное одобрение и anti-spam.
@@ -324,16 +335,19 @@ breakevenReward                 ≈ 0.1083 ETH (108_333_333_333_333_332 wei)
 - если проект не пополнил эскроу, одобрение ревертит
   `InsufficientRewardEscrow`, а отложенная награда (`pendingReward`) ждёт
   `topUpRewardEscrow`;
-- при деактивации проекта остаток эскроу возвращается владельцу: если у
-  проекта остались отложенные обязательства, они конкурируют за будущее
-  пополнение — владелец обязан пополнить резерв, иначе `claimReward`
-  останется недоступным;
+- деактивация проекта с `pendingRewardByProject > 0` ревертит
+  `PendingRewardOutstanding`: остаток эскроу нельзя вернуть владельцу,
+  пока отложенная награда не погашена через `claimReward`. Это не создаёт
+  бэкинг само по себе, но не даёт обойти обязательство деактивацией;
+- если владелец не пополняет резерв, `claimReward` остаётся недоступным;
+  контракт не принуждает к пополнению (остаточный риск, см. S-2);
 - пауза/blacklist самого токена блокирует `withdrawToken` (pull), но не
   разрешение споров и не разблокировку стейков.
 
 **Mitigation:** pull-схема, идемпотентный `claimReward`, fuzz-тест на
-4 режима нехватки эскроу. Учесть в мониторинге: `rewardEscrow` и
-`pendingReward` по проектам.
+4 режима нехватки эскроу, блокировка деактивации при `pendingReward`.
+Учесть в мониторинге: `rewardEscrow`, `pendingReward` и
+`pendingRewardByProject` по проектам.
 
 ### S-9. Нестандартные ERC20 — ACCEPTED (testnet)
 
@@ -453,7 +467,7 @@ ETH-часть: депозиты работ и stray ETH смешаны с об�
 
 ## 5. Инварианты и тесты
 
-`forge test -vvv`: 70 тестов (8 инвариантов считаются одним тестом-сьютом), 0 failed.
+`forge test -vvv`: 71 тест (9 инвариантов считаются одним тестом-сьютом), 0 failed.
 
 Инварианты (`[invariant] runs = 1000`, `depth = 100`, итого 100 000 вызовов,
 0 reverts, 0 discards):
@@ -464,6 +478,7 @@ ETH-часть: депозиты работ и stray ETH смешаны с об�
 | `invariant_TotalSupplyCap` | `totalSupply ≤ MAX_TOTAL_SUPPLY` |
 | `invariant_DisputeTerminal` | просроченный спор не остаётся `OPEN` |
 | `invariant_PendingRewardNotLost` | `pendingReward` не теряется и не платится дважды |
+| `invariant_PendingRewardBacked` | `pendingRewardByProject[pid] == Σ pendingReward работ pid` |
 | `invariant_RepGrantedOnce` | approval-rep ровно один раз на работу |
 | `invariant_EthSolvency` | `address(registry).balance ≥ totalPendingEth` |
 | `invariant_TokenSolvency` | `WORK.balanceOf(registry) ≥ totalTokenObligations` |
@@ -572,6 +587,14 @@ Safe harbor: исследование в рамках testnet и без вред
 
 ## 10. Changelog
 
+- **2026-11-21 — п.9b: pendingReward по проекту и блокировка деактивации.**
+  Добавлен running-sum `pendingRewardByProject` (`+=` при отложенной
+  награде в `_payAuthorFromEscrow` и CANCELLED-ветке `resolveDispute`,
+  `-=` в `claimReward`); `setProjectActive(false)` ревертит
+  `PendingRewardOutstanding` при ненулевом значении. Тест
+  `test_ProjectDeactivationBlockedByPendingReward`, инвариант
+  `invariant_PendingRewardBacked` (1000×100, 0 reverts). S-8 и S-2
+  обновлены. Runtime `WorkRegistryV6`: 20 442 B (margin 4 134 B).
 - **2026-11-21 — п.9: токен-solvency и запрет перезаписи rep-очереди.**
   Добавлен `totalTokenObligations` (running-sum эскроу + work.escrow +
   pendingTokenWithdrawals), инварианты `invariant_TokenSolvency` и

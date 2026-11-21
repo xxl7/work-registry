@@ -454,6 +454,26 @@ contract WorkRegistryInvariantsTest is Test {
         }
     }
 
+    /// @dev Running-sum по проекту равен сумме pendingReward его работ.
+    ///      Проверяет, что деактивация не может обойти отложенные
+    ///      обязательства, а claimReward уменьшает счётчик ровно на сумму.
+    function invariant_PendingRewardBacked() public view {
+        uint256 projects = registry.projectCount();
+        for (uint256 pid = 0; pid < projects; pid++) {
+            uint256 sum;
+            uint256 works = registry.workCount();
+            for (uint256 wid = 0; wid < works; wid++) {
+                (uint256 wp,,,,,,,) = registry.works(wid);
+                if (wp == pid) sum += registry.pendingReward(wid);
+            }
+            assertEq(
+                registry.pendingRewardByProject(pid),
+                sum,
+                "pendingRewardByProject != sum(pendingReward)"
+            );
+        }
+    }
+
     /// @dev Solvency: контракт всегда держит ETH не меньше суммы всех
     ///      обязательств перед пользователями. totalPendingEth растёт в
     ///      _credit и уменьшается в withdraw.

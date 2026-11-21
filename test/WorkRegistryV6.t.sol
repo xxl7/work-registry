@@ -789,6 +789,64 @@ contract WorkRegistryV6Test is Test {
     }
 
     // ------------------------------------------------------------------
+    // Деактивация блокируется отложенной наградой
+    // ------------------------------------------------------------------
+    function test_ProjectDeactivationBlockedByPendingReward() public {
+        uint256 pid = _project();
+
+        // Первая работа забирает весь эскроу проекта.
+        uint256 first = _work(pid);
+        vm.prank(validator);
+        registry.validateWork(first, 0, 0, true);
+        assertEq(_projectEscrow(pid), 0, "escrow spent by first work");
+
+        // Вторая работа отклонена; автор выигрывает спор, эскроу пуст,
+        // поэтому награда откладывается и учитывается по проекту.
+        uint256 second = _work(pid);
+        vm.prank(validator);
+        registry.validateWork(second, 0, 0, false);
+
+        uint256 did = _open(second, pid, author);
+        _assign(did);
+        _voteAll(did, true);
+        registry.resolveDispute(did);
+
+        assertEq(registry.pendingReward(second), REWARD, "reward deferred");
+        assertEq(registry.pendingRewardByProject(pid), REWARD, "project pending tracked");
+
+        // Деактивация при непогашенном обязательстве запрещена.
+        vm.prank(projectOwner);
+        vm.expectRevert(WorkRegistryV6.PendingRewardOutstanding.selector);
+        registry.setProjectActive(pid, false);
+
+        // Включение не блокируется даже при pendingReward.
+        vm.prank(projectOwner);
+        registry.setProjectActive(pid, true);
+
+        // Пополняем эскроу с запасом и гасим обязательство.
+        uint256 extra = 10 ether;
+        _topUp(pid, REWARD + extra);
+        registry.claimReward(second);
+
+        assertEq(registry.pendingReward(second), 0, "pending cleared");
+        assertEq(registry.pendingRewardByProject(pid), 0, "project pending cleared");
+        assertEq(_projectEscrow(pid), extra, "only surplus remains in escrow");
+
+        // Теперь деактивация разрешена, остаток уходит через pull.
+        uint256 ownerBefore = registry.pendingTokenWithdrawals(projectOwner);
+        vm.prank(projectOwner);
+        registry.setProjectActive(pid, false);
+
+        assertEq(_projectEscrow(pid), 0, "escrow cleared on deactivation");
+        assertEq(registry.pendingTokenWithdrawals(projectOwner), ownerBefore + extra, "surplus credited");
+
+        uint256 balanceBefore = token.balanceOf(projectOwner);
+        vm.prank(projectOwner);
+        registry.withdrawToken();
+        assertEq(token.balanceOf(projectOwner), balanceBefore + extra, "surplus withdrawn via pull");
+    }
+
+    // ------------------------------------------------------------------
     // Pull-выплаты ERC20
     // ------------------------------------------------------------------
     function test_WithdrawToken() public {
