@@ -3,33 +3,8 @@ pragma solidity 0.8.24;
 
 import {Test} from "forge-std/Test.sol";
 import {Vm} from "forge-std/Vm.sol";
-import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {WorkRegistryV6} from "../../src/WorkRegistryV6.sol";
 import {WorkToken} from "../../src/WorkToken.sol";
-
-/// @dev Токен с паузой: проверяем, что сбой минта (pause) не блокирует спор.
-contract PausableMintToken is ERC20 {
-    bool public paused;
-    address public minter;
-
-    constructor() ERC20("Pausable", "PAUSE") {
-        minter = msg.sender;
-    }
-
-    function setPaused(bool p) external {
-        paused = p;
-    }
-
-    function setMinter(address m) external {
-        minter = m;
-    }
-
-    function mint(address to, uint256 amount) external {
-        require(!paused, "PAUSED");
-        require(msg.sender == minter, "NOT_MINTER");
-        _mint(to, amount);
-    }
-}
 
 /// @dev Handler для инвариант-фаззинга. Все вызовы реестра идут через него,
 ///      поэтому Foundry не трогает контракт напрямую и не обходит проверки.
@@ -256,27 +231,29 @@ contract WorkRegistryHandler {
         _progressAll();
     }
 
-    function settleFailedMint(uint256 workSeed) external {
-        (bool ok, uint256 wid) = _workAt(workSeed);
-        if (!ok) return;
+    /// @dev Пополнение эскроу наград проекта (только projectOwner).
+    ///      Проверяем, что операция не ломает учёт стейков и cap поставки.
+    function topUpRewardEscrow(uint256 amountSeed) external {
+        uint256 amount = (amountSeed % 25 ether) + 1;
 
-        (, WorkRegistryV6.WorkStatusV6 st) = _workState(wid);
-        if (st != WorkRegistryV6.WorkStatusV6.APPROVED_PENDING) return;
-        if (!registry.mintFailed(wid)) return;
+        vm.prank(projectOwner);
+        try registry.topUpRewardEscrow(projectId, amount) {} catch {}
 
-        uint256 end = registry.workDisputeWindowEnd(wid);
-        if (block.timestamp <= end) vm.warp(end + 1);
-
-        try registry.settleFailedMint(wid) {} catch {}
         _progressAll();
     }
 
-    function retryMint(uint256 workSeed) external {
-        (bool ok, uint256 wid) = _workAt(workSeed);
-        if (!ok) return;
-        if (!registry.mintFailed(wid)) return;
+    /// @dev Вывод ETH-обязательств: проверяем, что totalPendingEth
+    ///      уменьшается синхронно с pendingWithdrawals.
+    function withdraw(uint256 seed) external {
+        address who;
+        uint256 pick = seed % 6;
+        if (pick == 0) who = projectOwner;
+        else if (pick == 1) who = author;
+        else who = jurors[pick - 2];
 
-        try registry.retryMint(wid) {} catch {}
+        vm.prank(who);
+        try registry.withdraw() {} catch {}
+
         _progressAll();
     }
 
@@ -386,6 +363,11 @@ contract WorkRegistryInvariantsTest is Test {
         vm.deal(j3, 10 ether);
         vm.deal(j4, 10 ether);
 
+        // Эскроу наград: projectOwner получает WORK и даёт approve реестру.
+        token.transfer(projectOwner, 100_000 ether);
+        vm.prank(projectOwner);
+        token.approve(address(registry), type(uint256).max);
+
         vm.prank(projectOwner);
         projectId = registry.registerProject(
             REWARD, WORK_DEPOSIT, FEE_BPS, WorkRegistryV6.ValidationMode.DELEGATED
@@ -458,6 +440,17 @@ contract WorkRegistryInvariantsTest is Test {
         }
     }
 
+    /// @dev Solvency: контракт всегда держит ETH не меньше суммы всех
+    ///      обязательств перед пользователями. totalPendingEth растёт в
+    ///      _credit и уменьшается в withdraw.
+    function invariant_EthSolvency() public view {
+        assertGe(
+            address(registry).balance,
+            registry.totalPendingEth(),
+            "ETH balance below pending obligations"
+        );
+    }
+
     function invariant_RepGrantedOnce() public view {
         uint256 n = registry.workCount();
         for (uint256 i = 0; i < n; i++) {
@@ -468,9 +461,9 @@ contract WorkRegistryInvariantsTest is Test {
     }
 }
 
-/// @dev Отдельный контракт для fuzz-теста сбоя минта: каждый запуск
-///      разворачивает свой мир, чтобы менять состояние токена свободно.
-contract WorkRegistryMintFailureFuzzTest is Test {
+/// @dev Отдельный контракт для fuzz-теста нехватки эскроу: каждый запуск
+///      разворачивает свой мир, чтобы свободно управлять эскроу проекта.
+contract WorkRegistryEscrowShortfallFuzzTest is Test {
     address projectOwner = address(0xA11CE);
     address author = address(0xB0B);
     address validator = address(0xCA401);
@@ -483,9 +476,9 @@ contract WorkRegistryMintFailureFuzzTest is Test {
     uint256 constant WORK_DEPOSIT = 0.001 ether;
     uint16 constant FEE_BPS = 200;
 
-    /// @param mode 0 — минт работает, 1 — отозвана роль, 2 — исчерпан cap,
-    ///             3 — токен на паузе.
-    function testFuzz_ResolveDisputeNeverRevertsOnMintFailure(uint8 mode) public {
+    /// @param mode 0 — эскроу полный, 1 — эскроу пуст, 2 — эскроу частичный,
+    ///             3 — эскроу пуст, но потом пополняется перед claimReward.
+    function testFuzz_ResolveDisputeNeverRevertsOnEscrowShortfall(uint8 mode) public {
         mode = uint8(bound(mode, 0, 3));
 
         (WorkRegistryV6 reg, uint256 pid) = _deployWorld(mode);
@@ -519,18 +512,31 @@ contract WorkRegistryMintFailureFuzzTest is Test {
         }
         vm.warp(block.timestamp + reg.REVEAL_WINDOW() + 1);
 
-        // Главная проверка: решение не ревертит из-за состояния минта.
+        // Главная проверка: решение не ревертит из-за нехватки эскроу.
         reg.resolveDispute(did);
 
         (,,,, WorkRegistryV6.WorkStatusV6 st,,,) = reg.works(wid);
         assertEq(uint256(st), uint256(WorkRegistryV6.WorkStatusV6.APPROVED), "work not APPROVED");
 
         if (mode == 0) {
-            assertTrue(reg.rewardPaid(wid), "paid when mint works");
+            assertTrue(reg.rewardPaid(wid), "paid with full escrow");
             assertEq(reg.pendingReward(wid), 0, "no deferred reward on success");
         } else {
-            assertFalse(reg.rewardPaid(wid), "paid despite mint failure");
+            assertFalse(reg.rewardPaid(wid), "paid despite escrow shortfall");
             assertEq(reg.pendingReward(wid), REWARD, "reward not deferred");
+
+            // Без пополнения claimReward невозможен и не теряет обязательство.
+            vm.expectRevert(WorkRegistryV6.InsufficientRewardEscrow.selector);
+            reg.claimReward(wid);
+            assertEq(reg.pendingReward(wid), REWARD, "pending reward lost on failed claim");
+
+            if (mode == 3) {
+                vm.prank(projectOwner);
+                reg.topUpRewardEscrow(pid, REWARD);
+                reg.claimReward(wid);
+                assertTrue(reg.rewardPaid(wid), "not paid after top-up");
+                assertEq(reg.pendingReward(wid), 0, "pending not cleared");
+            }
         }
 
         for (uint256 i = 0; i < 3; i++) {
@@ -541,28 +547,26 @@ contract WorkRegistryMintFailureFuzzTest is Test {
     }
 
     function _deployWorld(uint8 mode) internal returns (WorkRegistryV6 reg, uint256 pid) {
-        if (mode == 3) {
-            PausableMintToken mt = new PausableMintToken();
-            reg = new WorkRegistryV6(address(mt), address(this));
-            mt.setMinter(address(reg));
-            pid = _seedWorld(reg);
-            mt.setPaused(true);
-            return (reg, pid);
-        }
-
         WorkToken wt = new WorkToken(address(this));
         reg = new WorkRegistryV6(address(wt), address(this));
-        wt.grantRole(wt.MINTER_ROLE(), address(reg));
-        if (mode == 2) {
-            wt.mint(address(this), wt.MAX_SUPPLY() - wt.totalSupply());
+        pid = _seedWorld(reg, wt);
+
+        if (mode == 1 || mode == 2 || mode == 3) {
+            // Деактивация возвращает весь остаток эскроу владельцу.
+            vm.prank(projectOwner);
+            reg.setProjectActive(pid, false);
+            vm.prank(projectOwner);
+            reg.setProjectActive(pid, true);
         }
-        pid = _seedWorld(reg);
-        if (mode == 1) {
-            wt.revokeRole(wt.MINTER_ROLE(), address(reg));
+
+        if (mode == 2) {
+            // Частичное пополнение: меньше награды, shortfall сохраняется.
+            vm.prank(projectOwner);
+            reg.topUpRewardEscrow(pid, REWARD / 4);
         }
     }
 
-    function _seedWorld(WorkRegistryV6 reg) internal returns (uint256 pid) {
+    function _seedWorld(WorkRegistryV6 reg, WorkToken wt) internal returns (uint256 pid) {
         reg.queueRepGrant(validator, 100);
         reg.queueRepGrant(j1, 50);
         reg.queueRepGrant(j2, 50);
@@ -581,6 +585,11 @@ contract WorkRegistryMintFailureFuzzTest is Test {
         vm.deal(j2, 10 ether);
         vm.deal(j3, 10 ether);
         vm.deal(j4, 10 ether);
+
+        // Эскроу наград: projectOwner получает WORK и даёт approve реестру.
+        wt.transfer(projectOwner, 100_000 ether);
+        vm.prank(projectOwner);
+        wt.approve(address(reg), type(uint256).max);
 
         vm.prank(projectOwner);
         pid = reg.registerProject(

@@ -26,6 +26,12 @@ contract WorkRegistryV6Test is Test {
         registry = new WorkRegistryV6(address(token), address(this));
         token.grantRole(token.MINTER_ROLE(), address(registry));
 
+        // Эскроу наград: владелец проекта получает WORK и заранее даёт
+        // approve реестру (registerProject делает safeTransferFrom).
+        token.transfer(projectOwner, 1_000_000 ether);
+        vm.prank(projectOwner);
+        token.approve(address(registry), type(uint256).max);
+
         // Репутация выдаётся через таймлок: очередь -> задержка -> исполнение
         registry.queueRepGrant(validator, 100);
         registry.queueRepGrant(j1, 50);
@@ -115,6 +121,15 @@ contract WorkRegistryV6Test is Test {
         (,,,,,,, e) = registry.works(wid);
     }
 
+    function _projectEscrow(uint256 pid) internal view returns (uint256 e) {
+        (,,,,,, e,) = registry.projects(pid);
+    }
+
+    function _topUp(uint256 pid, uint256 amount) internal {
+        vm.prank(projectOwner);
+        registry.topUpRewardEscrow(pid, amount);
+    }
+
     // ------------------------------------------------------------------
     // H-3: депозит возвращается при approve
     // ------------------------------------------------------------------
@@ -126,7 +141,9 @@ contract WorkRegistryV6Test is Test {
         registry.validateWork(wid, 0, 0, true);
 
         assertEq(registry.pendingWithdrawals(author), DEPOSIT, "deposit credited");
-        assertEq(token.balanceOf(address(registry)), REWARD, "escrow minted");
+        assertEq(token.balanceOf(address(registry)), REWARD, "escrow funded at registration");
+        assertEq(_projectEscrow(pid), 0, "project escrow spent");
+        assertEq(_escrow(wid), REWARD, "work escrow reserved");
         assertEq(token.balanceOf(author), 0, "no push transfer");
         assertEq(registry.rep(author), 30, "author rep");
         assertEq(registry.rep(validator), 101, "validator rep");
@@ -210,20 +227,25 @@ contract WorkRegistryV6Test is Test {
     }
 
     // ------------------------------------------------------------------
-    // Fallback: сбой минта не блокирует спор и не запирает стейки
+    // Нехватка эскроу не блокирует спор и не запирает стейки
     // ------------------------------------------------------------------
-    function test_DeferredRewardWhenMintFails() public {
+    function test_DeferredRewardWhenEscrowShortfall() public {
         uint256 pid = _project();
-        uint256 wid = _work(pid);
 
+        // Первая работа забирает весь эскроу проекта.
+        uint256 first = _work(pid);
+        vm.prank(validator);
+        registry.validateWork(first, 0, 0, true);
+        assertEq(_projectEscrow(pid), 0, "escrow spent by first work");
+
+        // Вторая работа отклонена; автор выигрывает спор, но эскроу пуст.
+        uint256 wid = _work(pid);
         vm.prank(validator);
         registry.validateWork(wid, 0, 0, false);
 
         uint256 did = _open(wid, pid, author);
         _assign(did);
         address[3] memory jury = registry.getJury(did);
-
-        token.revokeRole(token.MINTER_ROLE(), address(registry));
 
         vm.expectRevert(WorkRegistryV6.NothingToWithdraw.selector);
         registry.claimReward(wid);
@@ -242,106 +264,58 @@ contract WorkRegistryV6Test is Test {
             registry.leaveJuror();
         }
 
-        vm.expectRevert(WorkRegistryV6.MintFailedRevert.selector);
+        vm.expectRevert(WorkRegistryV6.InsufficientRewardEscrow.selector);
         registry.claimReward(wid);
         assertEq(registry.pendingReward(wid), REWARD, "still pending");
 
-        token.grantRole(token.MINTER_ROLE(), address(registry));
+        _topUp(pid, REWARD);
+        uint256 authorBefore = registry.pendingTokenWithdrawals(author);
+        uint256 ownerBefore = registry.pendingTokenWithdrawals(address(this));
         registry.claimReward(wid);
 
         uint256 fee = (REWARD * FEE_BPS) / 10_000;
         assertEq(registry.pendingReward(wid), 0, "pending cleared");
         assertTrue(registry.rewardPaid(wid), "rewardPaid");
-        assertEq(registry.pendingTokenWithdrawals(author), REWARD - fee, "author payout");
-        assertEq(registry.pendingTokenWithdrawals(address(this)), fee, "protocol fee");
+        assertEq(registry.pendingTokenWithdrawals(author), authorBefore + REWARD - fee, "author payout");
+        assertEq(registry.pendingTokenWithdrawals(address(this)), ownerBefore + fee, "protocol fee");
     }
 
     // ------------------------------------------------------------------
-    // Минт упал на validateWork: после окна — отложенная выплата, а не лимб
+    // Спор по одобренной работе: эскроу уже зарезервирован
     // ------------------------------------------------------------------
-    function test_SettleFailedMintAfterWindow() public {
+    function test_DisputeAllowedForApprovedPending() public {
         uint256 pid = _project();
         uint256 wid = _work(pid);
 
-        token.revokeRole(token.MINTER_ROLE(), address(registry));
-
         vm.prank(validator);
         registry.validateWork(wid, 0, 0, true);
+        assertEq(_escrow(wid), REWARD, "escrow reserved at approve");
+        assertEq(_projectEscrow(pid), 0, "project escrow spent");
 
-        assertEq(uint256(_status(wid)), uint256(WorkRegistryV6.WorkStatusV6.APPROVED_PENDING));
-        assertTrue(registry.mintFailed(wid), "mint failed");
-        assertEq(registry.pendingWithdrawals(author), DEPOSIT, "deposit refunded");
-        assertEq(registry.rep(author), 0, "no rep on failed mint");
-
-        vm.expectRevert(WorkRegistryV6.DisputeWindowOpen.selector);
-        registry.settleFailedMint(wid);
-
-        vm.warp(registry.workDisputeWindowEnd(wid) + 1);
-        registry.settleFailedMint(wid);
-
-        assertEq(uint256(_status(wid)), uint256(WorkRegistryV6.WorkStatusV6.APPROVED), "approved");
-        assertEq(registry.pendingReward(wid), REWARD, "reward deferred");
-        assertEq(registry.rep(author), 30, "author rep granted once");
-        assertEq(registry.rep(validator), 101, "validator rep granted once");
-
-        vm.expectRevert(WorkRegistryV6.InvalidStatus.selector);
-        registry.settleFailedMint(wid);
-
-        vm.expectRevert(WorkRegistryV6.MintFailedRevert.selector);
-        registry.claimReward(wid);
-        assertEq(registry.pendingReward(wid), REWARD, "still pending");
-
-        token.grantRole(token.MINTER_ROLE(), address(registry));
-        registry.claimReward(wid);
-
-        uint256 fee = (REWARD * FEE_BPS) / 10_000;
-        assertEq(registry.pendingReward(wid), 0, "pending cleared");
-        assertTrue(registry.rewardPaid(wid), "rewardPaid");
-        assertEq(registry.pendingTokenWithdrawals(author), REWARD - fee, "author payout");
-        assertEq(registry.pendingTokenWithdrawals(address(this)), fee, "protocol fee");
-    }
-
-    // ------------------------------------------------------------------
-    // mintFailed: спор по одобрению разрешён (priorStatus = APPROVED_PENDING)
-    // ------------------------------------------------------------------
-    function test_DisputeAllowedForFailedMintApproval() public {
-        uint256 pid = _project();
-        uint256 wid = _work(pid);
-
-        token.revokeRole(token.MINTER_ROLE(), address(registry));
-
-        vm.prank(validator);
-        registry.validateWork(wid, 0, 0, true);
-        assertTrue(registry.mintFailed(wid), "mint failed");
-        assertEq(_escrow(wid), 0, "no escrow");
-
-        // Заказчик может оспорить одобрение, несмотря на сбой минта
+        // Заказчик может оспорить одобрение
         uint256 did = _open(wid, pid, projectOwner);
         _assign(did);
         _voteAll(did, true);
         registry.resolveDispute(did);
 
-        // Автор победил: минт всё ещё сломан -> отложенная награда
+        // Автор победил: зарезервированный escrow выплачивается
         assertEq(uint256(_status(wid)), uint256(WorkRegistryV6.WorkStatusV6.APPROVED));
-        assertEq(registry.pendingReward(wid), REWARD, "reward deferred");
+        assertEq(registry.pendingReward(wid), 0, "no deferral");
+        assertTrue(registry.rewardPaid(wid), "paid");
         assertTrue(registry.disputeResolved(wid), "dispute closed");
         assertEq(registry.rep(author), 30, "rep granted once");
-
-        token.grantRole(token.MINTER_ROLE(), address(registry));
-        registry.claimReward(wid);
 
         uint256 fee = (REWARD * FEE_BPS) / 10_000;
         assertEq(registry.pendingTokenWithdrawals(author), REWARD - fee, "author paid");
     }
 
     // ------------------------------------------------------------------
-    // CANCELLED по mintFailed-одобрению: награда откладывается, не REJECTED
+    // CANCELLED по одобрению: escrow освобождается автору, не REJECTED
     // ------------------------------------------------------------------
-    function test_CancelledDisputeOnFailedMintDefersReward() public {
+    function test_CancelledDisputeReleasesReservedEscrow() public {
         uint256 pid = _project();
         uint256 wid = _work(pid);
 
-        token.revokeRole(token.MINTER_ROLE(), address(registry));
         vm.prank(validator);
         registry.validateWork(wid, 0, 0, true);
 
@@ -364,62 +338,68 @@ contract WorkRegistryV6Test is Test {
         registry.resolveDispute(did);
 
         assertEq(uint256(_status(wid)), uint256(WorkRegistryV6.WorkStatusV6.APPROVED), "not rejected");
-        assertEq(registry.pendingReward(wid), REWARD, "reward deferred");
+        assertEq(registry.pendingReward(wid), 0, "no deferral");
+        assertTrue(registry.rewardPaid(wid), "escrow released");
         assertTrue(registry.disputeResolved(wid), "closed");
-
-        token.grantRole(token.MINTER_ROLE(), address(registry));
-        registry.claimReward(wid);
 
         uint256 fee = (REWARD * FEE_BPS) / 10_000;
         assertEq(registry.pendingTokenWithdrawals(author), REWARD - fee, "author paid");
     }
 
     // ------------------------------------------------------------------
-    // claimReward: двойной сбой минта не теряет награду
+    // claimReward: двойная нехватка эскроу не теряет награду
     // ------------------------------------------------------------------
     function test_ClaimRewardTwiceFailsThenSucceeds() public {
         uint256 pid = _project();
-        uint256 wid = _work(pid);
 
-        // Минт сломан на approve -> pendingReward после окна спора
-        token.revokeRole(token.MINTER_ROLE(), address(registry));
+        // Первая работа забирает эскроу; вторая после спора остаётся без него
+        uint256 first = _work(pid);
         vm.prank(validator);
-        registry.validateWork(wid, 0, 0, true);
+        registry.validateWork(first, 0, 0, true);
+        assertEq(_projectEscrow(pid), 0, "escrow spent");
 
-        vm.warp(registry.workDisputeWindowEnd(wid) + 1);
-        registry.settleFailedMint(wid);
+        uint256 wid = _work(pid);
+        vm.prank(validator);
+        registry.validateWork(wid, 0, 0, false);
+
+        uint256 did = _open(wid, pid, author);
+        _assign(did);
+        _voteAll(did, true);
+        registry.resolveDispute(did);
 
         assertEq(uint256(_status(wid)), uint256(WorkRegistryV6.WorkStatusV6.APPROVED));
         assertEq(registry.pendingReward(wid), REWARD, "reward pending");
         assertFalse(registry.rewardPaid(wid), "not paid");
 
-        // Первый сбой: реверт, pendingReward цел
-        vm.expectRevert(WorkRegistryV6.MintFailedRevert.selector);
+        // Первая попытка: реверт, pendingReward цел
+        vm.expectRevert(WorkRegistryV6.InsufficientRewardEscrow.selector);
         registry.claimReward(wid);
         assertEq(registry.pendingReward(wid), REWARD, "intact after failure 1");
         assertFalse(registry.rewardPaid(wid), "still unpaid after failure 1");
 
-        // Второй сбой: минт всё ещё сломан, pendingReward снова цел
-        vm.expectRevert(WorkRegistryV6.MintFailedRevert.selector);
+        // Вторая попытка: эскроу всё ещё пуст, pendingReward снова цел
+        vm.expectRevert(WorkRegistryV6.InsufficientRewardEscrow.selector);
         registry.claimReward(wid);
         assertEq(registry.pendingReward(wid), REWARD, "intact after failure 2");
         assertFalse(registry.rewardPaid(wid), "still unpaid after failure 2");
 
-        // Восстановили минт: выплата ровно один раз
-        token.grantRole(token.MINTER_ROLE(), address(registry));
+        // Пополнили эскроу: выплата ровно один раз
+        _topUp(pid, REWARD);
+        uint256 authorBefore = registry.pendingTokenWithdrawals(author);
+        uint256 ownerBefore = registry.pendingTokenWithdrawals(address(this));
         registry.claimReward(wid);
 
         uint256 fee = (REWARD * FEE_BPS) / 10_000;
         assertEq(registry.pendingReward(wid), 0, "pending cleared");
         assertTrue(registry.rewardPaid(wid), "paid once");
-        assertEq(registry.pendingTokenWithdrawals(author), REWARD - fee, "author payout");
-        assertEq(registry.pendingTokenWithdrawals(address(this)), fee, "protocol fee");
+        assertEq(registry.pendingTokenWithdrawals(author), authorBefore + REWARD - fee, "author payout");
+        assertEq(registry.pendingTokenWithdrawals(address(this)), ownerBefore + fee, "protocol fee");
 
         // Повторный claim: NothingToWithdraw, балансы не меняются
         vm.expectRevert(WorkRegistryV6.NothingToWithdraw.selector);
         registry.claimReward(wid);
-        assertEq(registry.pendingTokenWithdrawals(author), REWARD - fee, "no double pay");
-        assertEq(registry.pendingTokenWithdrawals(address(this)), fee, "no double fee");
+        assertEq(registry.pendingTokenWithdrawals(author), authorBefore + REWARD - fee, "no double pay");
+        assertEq(registry.pendingTokenWithdrawals(address(this)), ownerBefore + fee, "no double fee");
     }
 
     // ------------------------------------------------------------------
@@ -657,31 +637,130 @@ contract WorkRegistryV6Test is Test {
         assertEq(registry.rep(validator), 51, "validator slashed, not regranted");
     }
 
-    function test_RepGrantedAfterRetryMintFinalize() public {
+    function test_RepGrantedOnceOnApproveAndFinalize() public {
         uint256 pid = _project();
         uint256 wid = _work(pid);
 
-        // Минт падает на approve: rep не начисляется, пока выплаты нет
-        token.revokeRole(token.MINTER_ROLE(), address(registry));
         vm.prank(validator);
         registry.validateWork(wid, 0, 0, true);
-        assertEq(registry.rep(author), 0, "no rep while mint failed");
 
-        // retryMint восстанавливает escrow, но rep ещё не фиксируется
-        token.grantRole(token.MINTER_ROLE(), address(registry));
-        registry.retryMint(wid);
-        assertEq(registry.rep(author), 0, "retryMint grants nothing yet");
+        // Approve резервирует эскроу и сразу начисляет rep ровно один раз.
+        assertEq(registry.rep(author), 30, "author +30 on approve");
+        assertEq(registry.rep(validator), 101, "validator +1 on approve");
+        assertTrue(registry.repGranted(wid), "repGranted set on approve");
+        assertEq(registry.repGrantCount(wid), 1, "one grant");
 
-        // Терминальное одобрение: ровно одно начисление
         vm.warp(registry.workDisputeWindowEnd(wid) + 1);
         registry.finalizeWork(wid);
 
-        assertEq(registry.rep(author), 30, "author +30 once on finalize");
-        assertEq(registry.rep(validator), 101, "validator +1 once on finalize");
-        assertTrue(registry.repGranted(wid), "repGranted set");
+        assertEq(registry.rep(author), 30, "no regrant on finalize");
+        assertEq(registry.rep(validator), 101, "validator unchanged on finalize");
+        assertEq(registry.repGrantCount(wid), 1, "still one grant");
 
         vm.expectRevert(WorkRegistryV6.InvalidStatus.selector);
         registry.finalizeWork(wid);
+    }
+
+    // ------------------------------------------------------------------
+    // Пункт 8A: эскроу награды проекта
+    // ------------------------------------------------------------------
+    function test_RegisterProjectRequiresRewardEscrow() public {
+        address newcomer = address(0xBEEF);
+        token.transfer(newcomer, REWARD);
+
+        // Без approve реестр не может списать награду.
+        vm.prank(newcomer);
+        vm.expectRevert();
+        registry.registerProject(REWARD, DEPOSIT, FEE_BPS, WorkRegistryV6.ValidationMode.DELEGATED);
+
+        // С approve регистрация переводит reward в эскроу реестра.
+        vm.prank(newcomer);
+        token.approve(address(registry), REWARD);
+        vm.prank(newcomer);
+        uint256 pid = registry.registerProject(REWARD, DEPOSIT, FEE_BPS, WorkRegistryV6.ValidationMode.DELEGATED);
+
+        assertEq(_projectEscrow(pid), REWARD, "project escrow funded");
+        assertEq(token.balanceOf(address(registry)), REWARD, "tokens held by registry");
+        assertEq(token.balanceOf(newcomer), 0, "owner paid reward");
+    }
+
+    function test_ApproveSpendsEscrowNotMint() public {
+        uint256 pid = _project();
+        uint256 supplyBefore = token.totalSupply();
+        uint256 registryBalanceBefore = token.balanceOf(address(registry));
+
+        uint256 wid = _work(pid);
+        assertEq(_projectEscrow(pid), REWARD, "escrow reserved at registration");
+
+        vm.prank(validator);
+        registry.validateWork(wid, 0, 0, true);
+
+        // Approve списывает эскроу, но не минтит: предложение не меняется.
+        assertEq(_projectEscrow(pid), 0, "project escrow spent");
+        assertEq(_escrow(wid), REWARD, "reward reserved for work");
+        assertEq(token.totalSupply(), supplyBefore, "no new supply");
+        assertEq(token.balanceOf(address(registry)), registryBalanceBefore, "no token movement");
+
+        // Фактический баланс реестра падает на reward только при выплате.
+        vm.warp(registry.workDisputeWindowEnd(wid) + 1);
+        registry.finalizeWork(wid);
+        vm.prank(author);
+        registry.withdrawToken();
+        registry.withdrawToken(); // fee принадлежит owner == address(this)
+
+        assertEq(token.balanceOf(address(registry)), 0, "registry balance falls by reward");
+        assertEq(token.totalSupply(), supplyBefore, "supply still unchanged");
+    }
+
+    function test_ApproveRevertsWhenEscrowInsufficient() public {
+        uint256 pid = _project();
+
+        // Первая работа расходует весь эскроу.
+        uint256 first = _work(pid);
+        vm.prank(validator);
+        registry.validateWork(first, 0, 0, true);
+        assertEq(_projectEscrow(pid), 0, "escrow spent");
+
+        // Вторая работа не может быть одобрена без пополнения.
+        uint256 second = _work(pid);
+        vm.prank(validator);
+        vm.expectRevert(WorkRegistryV6.InsufficientRewardEscrow.selector);
+        registry.validateWork(second, 0, 0, true);
+
+        // Отклонение не требует эскроу и работает как раньше.
+        vm.prank(validator);
+        registry.validateWork(second, 0, 0, false);
+        assertEq(uint256(_status(second)), uint256(WorkRegistryV6.WorkStatusV6.REJECTED));
+    }
+
+    function test_TopUpRewardEscrowOnlyProjectOwner() public {
+        uint256 pid = _project();
+
+        vm.prank(author);
+        vm.expectRevert(WorkRegistryV6.NotProjectOwner.selector);
+        registry.topUpRewardEscrow(pid, 10 ether);
+
+        _topUp(pid, 10 ether);
+        assertEq(_projectEscrow(pid), REWARD + 10 ether, "escrow topped up");
+    }
+
+    function test_ProjectCloseReturnsEscrowViaPull() public {
+        uint256 pid = _project();
+
+        vm.prank(projectOwner);
+        registry.setProjectActive(pid, false);
+
+        // Возврат идёт в pendingTokenWithdrawals, а не прямым transfer.
+        assertEq(_projectEscrow(pid), 0, "escrow cleared");
+        assertEq(registry.pendingTokenWithdrawals(projectOwner), REWARD, "escrow credited");
+        assertEq(token.balanceOf(address(registry)), REWARD, "tokens still in registry");
+        assertEq(token.balanceOf(projectOwner), 1_000_000 ether - REWARD, "not pushed");
+
+        vm.prank(projectOwner);
+        registry.withdrawToken();
+
+        assertEq(registry.pendingTokenWithdrawals(projectOwner), 0, "pull cleared");
+        assertEq(token.balanceOf(projectOwner), 1_000_000 ether, "escrow returned");
     }
 
     // ------------------------------------------------------------------

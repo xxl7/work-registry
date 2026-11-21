@@ -7,17 +7,15 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 
-interface IMintableToken is IERC20 {
-    function mint(address to, uint256 amount) external;
-}
-
 /// @title WorkRegistryV6
 /// @notice Реестр работ, репутации и споров с commit-reveal жюри.
 /// @dev Все ETH- и ERC20-выплаты выполняются по pull-схеме
 ///      (pendingWithdrawals / pendingTokenWithdrawals), чтобы сбой перевода
 ///      не блокировал разрешение спора и не запирал стейки арбитров.
+///      Награды работ финансируются эскроу владельца проекта в WORK,
+///      а не минтом: approve списывает reward из project.rewardEscrow.
 contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
-    using SafeERC20 for IMintableToken;
+    using SafeERC20 for IERC20;
 
     // =====================================================================
     // КОНСТАНТЫ
@@ -65,7 +63,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
 
     uint256 public constant MAX_TOTAL_SUPPLY = 100_000_000 ether;
 
-    IMintableToken public immutable workToken;
+    IERC20 public immutable workToken;
 
     // =====================================================================
     // ПРОЕКТЫ
@@ -81,6 +79,11 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         uint16  feeBps;
         bool    active;
         ValidationMode mode;
+        /// @dev Неизрасходованный эскроу наград в WORK (за вычетом
+        ///      уже выданных/зарезервированных под работы).
+        uint256 rewardEscrow;
+        /// @dev Проект создан в escrow-режиме (все проекты после V7).
+        bool    escrowed;
     }
 
     uint256 public projectCount;
@@ -175,15 +178,22 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     ///      проверяется инвариантом invariant_LockedStakesAccounting.
     uint256 public totalLockedStakes;
 
-    mapping(uint256 => bool) public mintFailed;
     mapping(uint256 => bool) public disputeResolved;
     /// @dev Награда по работе выплачена (ровно один раз).
     mapping(uint256 => bool) public rewardPaid;
-    /// @dev Отложенная награда: минт не удался при разрешении спора,
-    ///      но спор уже закрыт. Забирается через claimReward().
+    /// @dev Отложенная награда: эскроу проекта не хватило при разрешении
+    ///      спора. Забирается через claimReward() после topUpRewardEscrow.
     mapping(uint256 => uint256) public pendingReward;
 
+    /// @dev Историческая метрика минта наград. При эскроу-модели награды
+    ///      не минтится, поэтому остаётся 0; MAX_TOTAL_SUPPLY сохранён как
+    ///      публичный предел предложения токена.
     uint256 public totalMinted;
+
+    /// @dev Сумма всех ETH-обязательств перед пользователями.
+    ///      Растёт в _credit, уменьшается в withdraw; проверяется
+    ///      инвариантом invariant_EthSolvency.
+    uint256 public totalPendingEth;
 
     // =====================================================================
     // СОБЫТИЯ
@@ -199,8 +209,10 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     event WorkApprovedPending(uint256 indexed workId, address indexed validator, uint256 disputeWindowEnd, uint256 escrow);
     event WorkRejected(uint256 indexed workId, address indexed validator);
     event WorkFinalized(uint256 indexed workId, address indexed author, uint256 payout, uint256 fee);
-    event MintFailed(uint256 indexed workId, bytes reason);
-    event MintRetried(uint256 indexed workId, bool success);
+    event RewardDeferred(uint256 indexed workId, address indexed author, uint256 amount);
+    event RewardEscrowFunded(uint256 indexed projectId, uint256 amount);
+    event RewardEscrowToppedUp(uint256 indexed projectId, uint256 amount);
+    event RewardEscrowRefunded(uint256 indexed projectId, uint256 amount);
     event DisputeOpened(uint256 indexed disputeId, uint256 indexed workId, address indexed initiator, string reasonURI);
     event JuryAssigned(uint256 indexed disputeId, address juror1, address juror2, address juror3);
     event DisputeCancelled(uint256 indexed disputeId, uint256 refund);
@@ -215,7 +227,6 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     event Withdrawn(address indexed user, uint256 amount);
     event TokenWithdrawn(address indexed user, uint256 amount);
     event RewardPaid(uint256 indexed workId, address indexed author, uint256 payout, uint256 fee);
-    event RewardDeferred(uint256 indexed workId, address indexed author, uint256 amount);
 
     // =====================================================================
     // ОШИБКИ
@@ -249,29 +260,39 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     error ZeroAddress();
     error CannotRenounceOwnership();
     error StakeAccountingError();
-    error MintFailedRevert();
     error SeedNotReady();
     error SeedExpired();
     error JuryAlreadyAssigned();
     error JuryNotAssigned();
-    error MintNotFailed();
     error TimelockNotReady();
+    /// @dev Эскроу проекта меньше награды: проект не пополнил резерв.
+    error InsufficientRewardEscrow();
 
     constructor(address _workToken, address _owner) Ownable(_owner) {
         if (_workToken == address(0)) revert ZeroAddress();
-        workToken = IMintableToken(_workToken);
+        workToken = IERC20(_workToken);
     }
 
     // =====================================================================
     // ПРОЕКТЫ
     // =====================================================================
+    /// @notice Регистрирует проект и резервирует награду в WORK.
+    /// @dev Награда не минтится при approve, а списывается из эскроу
+    ///      проекта. Поэтому владелец проекта обязан заранее дать approve
+    ///      реестру и иметь `reward` на балансе: safeTransferFrom выполняется
+    ///      здесь, при регистрации.
     function registerProject(uint256 reward, uint256 depositAmount, uint16 feeBps, ValidationMode mode)
         external
+        nonReentrant
         returns (uint256 projectId)
     {
         if (feeBps > MAX_FEE_BPS) revert FeeTooHigh();
         if (reward > MAX_REWARD) revert RewardTooHigh();
         if (reward == 0) revert RewardTooLow();
+
+        // Эскроу награды: без предварительного approve вызов ревертится
+        // внутри SafeERC20/токена (ERC20InsufficientAllowance).
+        workToken.safeTransferFrom(msg.sender, address(this), reward);
 
         projectId = projectCount++;
         projects[projectId] = Project({
@@ -280,14 +301,46 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
             depositAmount: depositAmount,
             feeBps: feeBps,
             active: true,
-            mode: mode
+            mode: mode,
+            rewardEscrow: reward,
+            escrowed: true
         });
+        emit RewardEscrowFunded(projectId, reward);
         emit ProjectRegistered(projectId, msg.sender, reward, feeBps, mode);
     }
 
-    function setProjectActive(uint256 projectId, bool active) external {
+    /// @notice Пополнение эскроу наград проекта.
+    /// @dev Без таймлока: только владелец проекта, только pull из его
+    ///      кошелька (safeTransferFrom). Пополнение нужно, когда несколько
+    ///      работ проекта претендуют на награду или когда эскроу был
+    ///      исчерпан раньше, чем закрылась отложенная выплата.
+    function topUpRewardEscrow(uint256 projectId, uint256 amount) external nonReentrant {
         if (projects[projectId].owner != msg.sender) revert NotProjectOwner();
-        projects[projectId].active = active;
+        if (amount == 0) revert InvalidStatus();
+
+        workToken.safeTransferFrom(msg.sender, address(this), amount);
+        projects[projectId].rewardEscrow += amount;
+
+        emit RewardEscrowToppedUp(projectId, amount);
+    }
+
+    /// @notice Включение/выключение проекта.
+    /// @dev При деактивации остаток эскроу возвращается владельцу проекта
+    ///      через pendingTokenWithdrawals (pull), а не прямым transfer.
+    ///      Уже зарезервированные под работы награды (work.escrow) не
+    ///      затрагиваются: они списаны из rewardEscrow при approve.
+    function setProjectActive(uint256 projectId, bool active) external nonReentrant {
+        Project storage p = projects[projectId];
+        if (p.owner != msg.sender) revert NotProjectOwner();
+        p.active = active;
+
+        if (!active && p.rewardEscrow > 0) {
+            uint256 refund = p.rewardEscrow;
+            p.rewardEscrow = 0;
+            _creditToken(p.owner, refund);
+            emit RewardEscrowRefunded(projectId, refund);
+        }
+
         emit ProjectActiveSet(projectId, active);
     }
 
@@ -366,7 +419,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         Work storage w = works[workId];
         if (w.status != WorkStatusV6.PENDING) revert InvalidStatus();
 
-        Project memory p = projects[w.projectId];
+        Project storage p = projects[w.projectId];
         if (!p.active) revert ProjectInactive();
 
         // Владелец проекта и автор не могут валидировать (фикс C-2)
@@ -385,34 +438,34 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
             return;
         }
 
-        // Approve: депозит возвращается ДО обнуления (фикс H-3)
+        // Approve: награда резервируется из эскроу проекта (минта нет).
+        // Проверка до любых изменений состояния работы: при нехватке
+        // эскроу проект обязан пополнить резерв до одобрения.
+        uint256 reward = p.reward;
+        if (p.rewardEscrow < reward) revert InsufficientRewardEscrow();
+        p.rewardEscrow -= reward;
+
+        // Депозит возвращается ДО обнуления (фикс H-3)
         uint256 depositToRefund = w.deposit;
         w.deposit = 0;
         w.status = WorkStatusV6.APPROVED_PENDING;
+        w.escrow = reward;
         workDisputeWindowEnd[workId] = block.timestamp + DISPUTE_WINDOW;
         _credit(w.author, depositToRefund);
+        _grantApprovalRep(workId);
 
-        // Минт в escrow: статус APPROVED_PENDING ставится сразу, но при сбое
-        // минта mintFailed блокирует finalize/openDispute до retryMint.
-        bool success = _mintToEscrow(workId, p.reward);
-        if (success) {
-            w.escrow = p.reward;
-            _grantApprovalRep(workId);
-        }
-
-        emit WorkApprovedPending(workId, msg.sender, workDisputeWindowEnd[workId], p.reward);
+        emit WorkApprovedPending(workId, msg.sender, workDisputeWindowEnd[workId], reward);
     }
 
     function finalizeWork(uint256 workId) external nonReentrant {
         Work storage w = works[workId];
         if (w.status != WorkStatusV6.APPROVED_PENDING) revert InvalidStatus();
-        if (mintFailed[workId]) revert InvalidStatus();
         if (disputeResolved[workId]) revert InvalidStatus();
         if (block.timestamp <= workDisputeWindowEnd[workId]) revert DisputeWindowOpen();
         if (w.escrow == 0) revert InvalidStatus();
 
-        // Если минт падал на validateWork, а retryMint восстановил его,
-        // rep ещё не начислена: фиксируем одобрение здесь (идемпотентно).
+        // approve уже начислил rep; вызов идемпотентен и нужен только на
+        // случай, если в будущем появятся пути без немедленного начисления.
         _grantApprovalRep(workId);
         _releaseEscrow(workId);
     }
@@ -665,7 +718,9 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
                     // Одобрение остаётся в силе, escrow выплачивается автору
                     _releaseEscrow(d.workId);
                 } else {
-                    // Минт не удался: фиксируем отложенную награду
+                    // Защитная ветка: approve всегда резервирует escrow,
+                    // поэтому на практике недостижима. Награда откладывается
+                    // до пополнения эскроу проекта.
                     w.status = WorkStatusV6.APPROVED;
                     pendingReward[d.workId] = p.reward;
                     _grantApprovalRep(d.workId);
@@ -691,10 +746,10 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
             if (w.escrow > 0) {
                 _releaseEscrow(d.workId);
             } else {
-                // Работа была REJECTED: минт награды и выплата автору (фикс H-4).
-                // При сбое минта спор всё равно закрывается, а награда
-                // откладывается до claimReward() — стейки жюри не запираются.
-                _mintAndPayAuthor(d.workId, p.reward);
+                // Работа была REJECTED: награда победителю резервируется из
+                // эскроу проекта. При нехватке эскроу спор всё равно
+                // закрывается, а награда откладывается до claimReward().
+                _payAuthorFromEscrow(d.workId, p.reward);
             }
         } else {
             d.status = DisputeStatus.RESOLVED_VALIDATOR;
@@ -718,59 +773,15 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     }
 
     // =====================================================================
-    // ПОВТОРНЫЙ МИНТ
+    // ОТЛОЖЕННАЯ НАГРАДА
     // =====================================================================
-    /// @notice Повторяет минт награды, если он не удался при валидации.
-    /// @dev Разрешён только для APPROVED_PENDING без escrow. Для APPROVED
-    ///      повторный минт запрещён, иначе токены зависнут без пути выплаты.
-    function retryMint(uint256 workId) external nonReentrant {
-        if (!mintFailed[workId]) revert NothingToRetry();
-
-        Work storage w = works[workId];
-        if (w.status != WorkStatusV6.APPROVED_PENDING) revert InvalidStatus();
-        if (w.escrow != 0) revert InvalidStatus();
-
-        Project memory p = projects[w.projectId];
-        mintFailed[workId] = false;
-
-        bool success = _mintToEscrow(workId, p.reward);
-        if (!success) {
-            mintFailed[workId] = true;
-            emit MintRetried(workId, false);
-            return;
-        }
-
-        w.escrow = p.reward;
-        emit MintRetried(workId, true);
-    }
-
-    /// @notice Закрывает работу, у которой минт награды не удался и не
-    ///         восстановился до конца окна спора.
-    /// @dev Переводит работу в APPROVED и фиксирует награду в pendingReward.
-    ///      Выплата произойдёт через claimReward(), когда минт станет возможен.
-    ///      Репутация начисляется здесь же — ровно один раз.
-    function settleFailedMint(uint256 workId) external nonReentrant {
-        Work storage w = works[workId];
-        if (w.status != WorkStatusV6.APPROVED_PENDING) revert InvalidStatus();
-        if (!mintFailed[workId]) revert MintNotFailed();
-        if (w.escrow != 0) revert InvalidStatus();
-        if (block.timestamp <= workDisputeWindowEnd[workId]) revert DisputeWindowOpen();
-        if (disputeResolved[workId]) revert InvalidStatus();
-
-        Project memory p = projects[w.projectId];
-
-        w.status = WorkStatusV6.APPROVED;
-        pendingReward[workId] = p.reward;
-
-        _grantApprovalRep(workId);
-
-        emit RewardDeferred(workId, w.author, p.reward);
-    }
-
-    /// @notice Выплата отложенной награды после сбоя минта при разрешении спора.
+    /// @notice Выплата отложенной награды после нехватки эскроу в споре.
     /// @dev Вызывать может любой (keeper), средства всегда идут автору.
-    ///      При повторном сбое минта транзакция ревертится, награда остаётся
-    ///      в pendingReward — можно попробовать снова позже.
+    ///      Если эскроу проекта всё ещё меньше награды, транзакция ревертится,
+    ///      награда остаётся в pendingReward — можно попробовать после
+    ///      topUpRewardEscrow. Идемпотентность: rewardPaid ставится в
+    ///      _releaseEscrow, а pendingReward обнуляется только вместе с
+    ///      успешным резервированием.
     function claimReward(uint256 workId) external nonReentrant {
         uint256 amount = pendingReward[workId];
         if (amount == 0) revert NothingToWithdraw();
@@ -779,16 +790,11 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         if (w.status != WorkStatusV6.APPROVED) revert InvalidStatus();
         if (rewardPaid[workId]) revert InvalidStatus();
 
-        // CEI: pendingReward обнуляется только вместе с успешным минтом.
-        // Если минт ниже падает, весь вызов откатывается и награда
-        // остаётся в pendingReward — повторные попытки идемпотентны.
-        // rewardPaid ставится в _releaseEscrow, поэтому двойной выплаты
-        // быть не может даже при ручном вызове claimReward дважды.
+        if (!_reserveReward(w.projectId, amount)) revert InsufficientRewardEscrow();
+
+        // CEI: после успешного резервирования обнуляем обязательство и
+        // сразу выпускаем escrow автору/протоколу по pull-схеме.
         pendingReward[workId] = 0;
-
-        if (!_mintToEscrow(workId, amount)) revert MintFailedRevert();
-
-        mintFailed[workId] = false;
         w.escrow = amount;
         _releaseEscrow(workId);
     }
@@ -815,59 +821,35 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         return false;
     }
 
-    /// @dev Минт в escrow с проверкой фактически полученного количества.
-    ///      При сбое выставляет mintFailed и возвращает false (без revert).
-    function _mintToEscrow(uint256 workId, uint256 amount) internal returns (bool) {
-        if (amount == 0) return true;
-
-        if (totalMinted + amount > MAX_TOTAL_SUPPLY) {
-            mintFailed[workId] = true;
-            emit MintFailed(workId, bytes("MAX_TOTAL_SUPPLY"));
-            return false;
-        }
-
-        uint256 balanceBefore = workToken.balanceOf(address(this));
-
-        try workToken.mint(address(this), amount) {
-            uint256 received = workToken.balanceOf(address(this)) - balanceBefore;
-            if (received != amount) {
-                // Токен вернул false/выпустил меньше — не считаем минт успешным,
-                // но выпущенное учитываем и выводим протоколу.
-                mintFailed[workId] = true;
-                if (received > 0) {
-                    totalMinted += received;
-                    _creditToken(owner(), received);
-                }
-                emit MintFailed(workId, bytes("MINT_AMOUNT_MISMATCH"));
-                return false;
-            }
-        } catch (bytes memory reason) {
-            mintFailed[workId] = true;
-            emit MintFailed(workId, reason);
-            return false;
-        }
-
-        totalMinted += amount;
+    /// @dev Резервирует награду из эскроу проекта.
+    ///      Возвращает false, если свободного эскроу меньше amount; тогда
+    ///      награда откладывается в pendingReward до пополнения.
+    function _reserveReward(uint256 projectId, uint256 amount) internal returns (bool) {
+        Project storage p = projects[projectId];
+        if (p.rewardEscrow < amount) return false;
+        p.rewardEscrow -= amount;
         return true;
     }
 
-    /// @dev Минт награды по выигранному спору для REJECTED-работы.
-    ///      Если минт невозможен, спор НЕ блокируется: награда откладывается
-    ///      в pendingReward и выплачивается позже через claimReward().
-    function _mintAndPayAuthor(uint256 workId, uint256 amount) internal {
+    /// @dev Награда по выигранному спору для REJECTED-работы: списывается
+    ///      из эскроу проекта. Если эскроу не хватает, спор НЕ блокируется:
+    ///      награда откладывается в pendingReward и выплачивается позже
+    ///      через claimReward() после topUpRewardEscrow.
+    function _payAuthorFromEscrow(uint256 workId, uint256 amount) internal {
         if (rewardPaid[workId]) return;
         if (amount == 0) revert InvalidStatus();
 
-        if (!_mintToEscrow(workId, amount)) {
+        Work storage w = works[workId];
+
+        if (!_reserveReward(w.projectId, amount)) {
             pendingReward[workId] = amount;
-            works[workId].status = WorkStatusV6.APPROVED;
+            w.status = WorkStatusV6.APPROVED;
             _grantApprovalRep(workId);
-            emit RewardDeferred(workId, works[workId].author, amount);
+            emit RewardDeferred(workId, w.author, amount);
             return;
         }
 
-        mintFailed[workId] = false;
-        works[workId].escrow = amount;
+        w.escrow = amount;
         _grantApprovalRep(workId);
         _releaseEscrow(workId);
     }
@@ -904,11 +886,11 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
 
     /// @dev Одобрение работы: +30 автору и +1 валидатору, ровно один раз.
     ///      Единственная точка начисления rep за одобрение. Вызывается из:
-    ///        - validateWork (минт в escrow успешен);
-    ///        - settleFailedMint (минт не восстановился после окна);
-    ///        - _mintAndPayAuthor (победа автора в споре по REJECTED);
+    ///        - validateWork (награда зарезервирована из эскроу проекта);
+    ///        - finalizeWork (идемпотентно, страховка);
+    ///        - _payAuthorFromEscrow (победа автора в споре по REJECTED);
     ///        - CANCELLED-ветки resolveDispute при priorStatus APPROVED_PENDING
-    ///          без escrow (сбой минта).
+    ///          без escrow (защитная ветка).
     ///      Идемпотентность держится на repGranted[workId]: отмена спора
     ///      (cancelDispute) не сбрасывает флаг, поэтому approve → cancel →
     ///      reopen → resolve не начисляет rep повторно.
@@ -926,6 +908,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         if (amount == 0) return;
         if (to == address(0)) revert ZeroAddress();
         pendingWithdrawals[to] += amount;
+        totalPendingEth += amount;
     }
 
     function _creditToken(address to, uint256 amount) internal {
@@ -942,6 +925,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         if (amount == 0) revert NothingToWithdraw();
 
         pendingWithdrawals[msg.sender] = 0;
+        totalPendingEth -= amount;
         (bool ok,) = msg.sender.call{value: amount}("");
         if (!ok) revert TransferFailed();
 
