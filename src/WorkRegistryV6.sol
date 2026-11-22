@@ -303,6 +303,8 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     /// @dev У проекта есть незакрытый спор: деактивация запрещена, пока
     ///      спор не разрешён или не отменён.
     error OpenDisputeOutstanding();
+    /// @dev Фактически получено меньше, чем отправлено (fee-on-transfer).
+    error TokenTransferShortfall(uint256 received, uint256 expected);
 
     constructor(address _workToken, address _owner) Ownable(_owner) {
         if (_workToken == address(0)) revert ZeroAddress();
@@ -316,7 +318,8 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     /// @dev Награда не минтится при approve, а списывается из эскроу
     ///      проекта. Поэтому владелец проекта обязан заранее дать approve
     ///      реестру и иметь `reward` на балансе: safeTransferFrom выполняется
-    ///      здесь, при регистрации.
+    ///      здесь, при регистрации, а в эскроу зачисляется фактический
+    ///      прирост баланса (защита от fee-on-transfer).
     function registerProject(uint256 reward, uint256 depositAmount, uint16 feeBps, ValidationMode mode)
         external
         nonReentrant
@@ -327,8 +330,10 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         if (reward == 0) revert RewardTooLow();
 
         // Эскроу награды: без предварительного approve вызов ревертится
-        // внутри SafeERC20/токена (ERC20InsufficientAllowance).
-        workToken.safeTransferFrom(msg.sender, address(this), reward);
+        // внутри SafeERC20/токена (ERC20InsufficientAllowance). Зачисляем
+        // фактический прирост баланса, а не номинал: fee-on-transfer токен
+        // иначе создал бы обязательства без бэкинга.
+        uint256 received = _pullExact(msg.sender, reward);
 
         projectId = projectCount++;
         projects[projectId] = Project({
@@ -338,11 +343,11 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
             feeBps: feeBps,
             active: true,
             mode: mode,
-            rewardEscrow: reward,
+            rewardEscrow: received,
             escrowed: true
         });
-        totalTokenObligations += reward;
-        emit RewardEscrowFunded(projectId, reward);
+        totalTokenObligations += received;
+        emit RewardEscrowFunded(projectId, received);
         emit ProjectRegistered(projectId, msg.sender, reward, feeBps, mode);
     }
 
@@ -355,11 +360,11 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         if (projects[projectId].owner != msg.sender) revert NotProjectOwner();
         if (amount == 0) revert InvalidStatus();
 
-        workToken.safeTransferFrom(msg.sender, address(this), amount);
-        projects[projectId].rewardEscrow += amount;
-        totalTokenObligations += amount;
+        uint256 received = _pullExact(msg.sender, amount);
+        projects[projectId].rewardEscrow += received;
+        totalTokenObligations += received;
 
-        emit RewardEscrowToppedUp(projectId, amount);
+        emit RewardEscrowToppedUp(projectId, received);
     }
 
     /// @notice Включение/выключение проекта.
@@ -883,9 +888,22 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         return false;
     }
 
+    /// @dev Тянет токены в реестр и возвращает фактический прирост баланса.
+    ///      Для fee-on-transfer токена прирост меньше номинала: такой вызов
+    ///      ревертит, иначе эскроу учитывал бы несуществующие токены.
+    function _pullExact(address from, uint256 amount) internal returns (uint256 received) {
+        uint256 before = workToken.balanceOf(address(this));
+        workToken.safeTransferFrom(from, address(this), amount);
+        received = workToken.balanceOf(address(this)) - before;
+        if (received < amount) revert TokenTransferShortfall(received, amount);
+    }
+
     /// @dev Резервирует награду из эскроу проекта.
     ///      Возвращает false, если свободного эскроу меньше amount; тогда
     ///      награда откладывается в pendingReward до пополнения.
+    ///      Перевода получателю здесь нет (pull-схема): эскроу уже
+    ///      пополнен фактически полученной суммой, поэтому проверка
+    ///      прироста нужна только на входе (_pullExact).
     function _reserveReward(uint256 projectId, uint256 amount) internal returns (bool) {
         Project storage p = projects[projectId];
         if (p.rewardEscrow < amount) return false;

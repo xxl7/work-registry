@@ -2,8 +2,30 @@
 pragma solidity 0.8.24;
 
 import "forge-std/Test.sol";
+import "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import "../src/WorkToken.sol";
 import "../src/WorkRegistryV6.sol";
+
+/// @dev ERC20 с 1% fee-on-transfer: получатель всегда получает меньше
+///      номинала. Нужен только для проверки защиты эскроу.
+contract FeeOnTransferToken is ERC20 {
+    uint256 public constant FEE_BPS = 100;
+
+    constructor() ERC20("Fee Token", "FEE") {
+        _mint(msg.sender, 1_000_000 ether);
+    }
+
+    function _update(address from, address to, uint256 value) internal override {
+        if (from == address(0) || to == address(0)) {
+            super._update(from, to, value);
+            return;
+        }
+
+        uint256 fee = (value * FEE_BPS) / 10_000;
+        if (fee > 0) super._update(from, address(0xdead), fee);
+        super._update(from, to, value - fee);
+    }
+}
 
 contract WorkRegistryV6Test is Test {
     WorkToken token;
@@ -707,6 +729,22 @@ contract WorkRegistryV6Test is Test {
         assertEq(_projectEscrow(pid), REWARD, "project escrow funded");
         assertEq(token.balanceOf(address(registry)), REWARD, "tokens held by registry");
         assertEq(token.balanceOf(newcomer), 0, "owner paid reward");
+    }
+
+    /// @dev Fee-on-transfer токен: реестр получает 99 из 100, поэтому
+    ///      регистрация ревертит вместо создания необеспеченного эскроу.
+    function test_RegisterProjectRejectsFeeOnTransfer() public {
+        FeeOnTransferToken feeToken = new FeeOnTransferToken();
+        WorkRegistryV6 feeRegistry = new WorkRegistryV6(address(feeToken), address(this));
+
+        feeToken.approve(address(feeRegistry), type(uint256).max);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                WorkRegistryV6.TokenTransferShortfall.selector, 99 ether, REWARD
+            )
+        );
+        feeRegistry.registerProject(REWARD, DEPOSIT, FEE_BPS, WorkRegistryV6.ValidationMode.DELEGATED);
     }
 
     function test_ApproveSpendsEscrowNotMint() public {

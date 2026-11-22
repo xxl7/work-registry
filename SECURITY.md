@@ -361,8 +361,13 @@ breakevenReward                 ≈ 0.1083 ETH (108_333_333_333_333_332 wei)
 Контракт рассчитан на стандартный `WorkToken`. Эскроу использует
 `safeTransferFrom` при регистрации/пополнении и `safeTransfer` при выводе.
 
-- fee-on-transfer: реестр зачисляет в `rewardEscrow` номинальную сумму, а
-  фактически получает меньше; при выплате возможен shortfall.
+- fee-on-transfer: `registerProject` и `topUpRewardEscrow` зачисляют
+  фактический прирост `balanceOf(registry)`; если получено меньше номинала,
+  вызов ревертит `TokenTransferShortfall(received, expected)`. Поэтому
+  эскроу всегда обеспечен реально полученными токенами.
+- `withdrawToken` остаётся отдельным риском: pull-выплата отправляет
+  номинальную сумму, и при fee-on-transfer получатель может получить
+  меньше (реестр при этом списывает полную сумму обязательства).
 - rebasing/blacklist-токены не поддерживаются.
 - approve-паттерн: владелец проекта обязан заранее сделать `approve`;
   для нестандартных токенов (USDT-подобные `approve`-семантики) это
@@ -370,8 +375,9 @@ breakevenReward                 ≈ 0.1083 ETH (108_333_333_333_333_332 wei)
   собственный `WorkToken`.
 
 **Mainnet — Gate:** использовать только собственный проверенный токен;
-не подключать произвольные ERC20; при необходимости — `safeIncreaseAllowance`
-и проверка фактического прироста баланса при эскроу.
+не подключать произвольные ERC20. Проверка прироста баланса при эскроу
+реализована (`_pullExact`), но `withdrawToken` для fee-on-transfer токенов
+по-прежнему не гарантирует получателю номинал.
 
 ### S-10. Reorg и finality — ACCEPTED (testnet)
 
@@ -474,7 +480,7 @@ ETH-часть: депозиты работ и stray ETH смешаны с об�
 
 ## 5. Инварианты и тесты
 
-`forge test -vvv`: 71 тест (10 инвариантов считаются одним тестом-сьютом), 0 failed.
+`forge test -vvv`: 72 теста (10 инвариантов считаются одним тестом-сьютом), 0 failed.
 
 Инварианты (`[invariant] runs = 1000`, `depth = 100`, итого 100 000 вызовов,
 0 reverts, 0 discards):
@@ -597,6 +603,13 @@ Safe harbor: исследование в рамках testnet и без вред
 
 ## 10. Changelog
 
+- **2026-11-21 — fee-on-transfer: эскроу по фактическому приросту.**
+  `registerProject` и `topUpRewardEscrow` считают `received` как прирост
+  `balanceOf(registry)` и ревертят `TokenTransferShortfall(received, expected)`
+  при недополучении; в эскроу и `totalTokenObligations` зачисляется
+  `received`. Тест `test_RegisterProjectRejectsFeeOnTransfer` (1% fee).
+  `withdrawToken` остаётся риском для fee-on-transfer (S-9). Runtime
+  `WorkRegistryV6`: 21 045 B (margin 3 531 B).
 - **2026-11-21 — п.10: деактивация проекта под инвариантом.**
   Handler вызывает `setProjectActive` с чередованием `true/false`; добавлен
   инвариант `invariant_DeactivationRespectsPendingReward`
