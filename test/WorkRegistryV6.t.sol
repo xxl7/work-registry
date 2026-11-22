@@ -807,6 +807,13 @@ contract WorkRegistryV6Test is Test {
         registry.validateWork(second, 0, 0, false);
 
         uint256 did = _open(second, pid, author);
+
+        // Пока спор открыт, деактивация тоже запрещена: его разрешение
+        // после возврата эскроу могло бы отложить новую награду.
+        vm.prank(projectOwner);
+        vm.expectRevert(WorkRegistryV6.OpenDisputeOutstanding.selector);
+        registry.setProjectActive(pid, false);
+
         _assign(did);
         _voteAll(did, true);
         registry.resolveDispute(did);
@@ -832,6 +839,13 @@ contract WorkRegistryV6Test is Test {
         assertEq(registry.pendingRewardByProject(pid), 0, "project pending cleared");
         assertEq(_projectEscrow(pid), extra, "only surplus remains in escrow");
 
+        // Ещё одна отклонённая работа: после деактивации открыть по ней
+        // спор нельзя, иначе награда могла бы отложиться у проекта без
+        // эскроу.
+        uint256 third = _work(pid);
+        vm.prank(validator);
+        registry.validateWork(third, 0, 0, false);
+
         // Теперь деактивация разрешена, остаток уходит через pull.
         uint256 ownerBefore = registry.pendingTokenWithdrawals(projectOwner);
         vm.prank(projectOwner);
@@ -839,6 +853,11 @@ contract WorkRegistryV6Test is Test {
 
         assertEq(_projectEscrow(pid), 0, "escrow cleared on deactivation");
         assertEq(registry.pendingTokenWithdrawals(projectOwner), ownerBefore + extra, "surplus credited");
+
+        uint256 lateDeposit = registry.disputeDeposit(pid);
+        vm.prank(author);
+        vm.expectRevert(WorkRegistryV6.ProjectInactive.selector);
+        registry.openDispute{value: lateDeposit}(third, "late");
 
         uint256 balanceBefore = token.balanceOf(projectOwner);
         vm.prank(projectOwner);

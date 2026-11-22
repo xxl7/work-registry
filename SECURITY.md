@@ -339,15 +339,22 @@ breakevenReward                 ≈ 0.1083 ETH (108_333_333_333_333_332 wei)
   `PendingRewardOutstanding`: остаток эскроу нельзя вернуть владельцу,
   пока отложенная награда не погашена через `claimReward`. Это не создаёт
   бэкинг само по себе, но не даёт обойти обязательство деактивацией;
+- деактивация запрещена и при незакрытом споре (`OpenDisputeOutstanding`),
+  а `openDispute` требует активного проекта: иначе спор, разрешённый после
+  возврата эскроу, мог бы отложить новую награду уже неактивному проекту;
+- деактивация покрыта инвариантом `invariant_DeactivationRespectsPendingReward`
+  (handler вызывает `setProjectActive`, проверка по всем проектам:
+  `!active ⇒ pendingRewardByProject == 0`), а не только unit-тестом;
 - если владелец не пополняет резерв, `claimReward` остаётся недоступным;
   контракт не принуждает к пополнению (остаточный риск, см. S-2);
 - пауза/blacklist самого токена блокирует `withdrawToken` (pull), но не
   разрешение споров и не разблокировку стейков.
 
 **Mitigation:** pull-схема, идемпотентный `claimReward`, fuzz-тест на
-4 режима нехватки эскроу, блокировка деактивации при `pendingReward`.
-Учесть в мониторинге: `rewardEscrow`, `pendingReward` и
-`pendingRewardByProject` по проектам.
+4 режима нехватки эскроу, блокировка деактивации при `pendingReward` и
+открытых спорах, инвариант `invariant_DeactivationRespectsPendingReward`.
+Учесть в мониторинге: `rewardEscrow`, `pendingReward`,
+`pendingRewardByProject` и `openDisputesByProject` по проектам.
 
 ### S-9. Нестандартные ERC20 — ACCEPTED (testnet)
 
@@ -467,7 +474,7 @@ ETH-часть: депозиты работ и stray ETH смешаны с об�
 
 ## 5. Инварианты и тесты
 
-`forge test -vvv`: 71 тест (9 инвариантов считаются одним тестом-сьютом), 0 failed.
+`forge test -vvv`: 71 тест (10 инвариантов считаются одним тестом-сьютом), 0 failed.
 
 Инварианты (`[invariant] runs = 1000`, `depth = 100`, итого 100 000 вызовов,
 0 reverts, 0 discards):
@@ -479,14 +486,17 @@ ETH-часть: депозиты работ и stray ETH смешаны с об�
 | `invariant_DisputeTerminal` | просроченный спор не остаётся `OPEN` |
 | `invariant_PendingRewardNotLost` | `pendingReward` не теряется и не платится дважды |
 | `invariant_PendingRewardBacked` | `pendingRewardByProject[pid] == Σ pendingReward работ pid` |
+| `invariant_DeactivationRespectsPendingReward` | `!project.active ⇒ pendingRewardByProject[pid] == 0` |
 | `invariant_RepGrantedOnce` | approval-rep ровно один раз на работу |
 | `invariant_EthSolvency` | `address(registry).balance ≥ totalPendingEth` |
 | `invariant_TokenSolvency` | `WORK.balanceOf(registry) ≥ totalTokenObligations` |
 | `invariant_TokenObligationsExact` | в handler `balanceOf == totalTokenObligations` (точность учёта) |
 
-Handler также вызывает `topUpRewardEscrow`, `withdraw` и `withdrawToken`; инварианты
-`invariant_LockedStakesAccounting` и `invariant_TotalSupplyCap` остаются
-зелёными (пополнение эскроу не влияет на стейки и не минтит токены).
+Handler также вызывает `topUpRewardEscrow`, `setProjectActive`, `withdraw` и
+`withdrawToken`; инварианты `invariant_LockedStakesAccounting` и
+`invariant_TotalSupplyCap` остаются зелёными (пополнение эскроу не влияет на
+стейки и не минтит токены, деактивация не создаёт и не гасит обязательства
+сама по себе).
 
 Fuzz: `testFuzz_ResolveDisputeNeverRevertsOnEscrowShortfall` — 4 режима
 эскроу (полный, пустой, частичный, пустой + пополнение); `resolveDispute`
@@ -587,6 +597,17 @@ Safe harbor: исследование в рамках testnet и без вред
 
 ## 10. Changelog
 
+- **2026-11-21 — п.10: деактивация проекта под инвариантом.**
+  Handler вызывает `setProjectActive` с чередованием `true/false`; добавлен
+  инвариант `invariant_DeactivationRespectsPendingReward`
+  (`!active ⇒ pendingRewardByProject[pid] == 0`, 1000×100, 0 reverts).
+  Инвариант вскрыл обход: отклонённую работу можно было оспорить уже после
+  деактивации, и победа автора откладывала награду неактивному проекту.
+  Закрыто: `openDispute` требует активного проекта (`ProjectInactive`), а
+  `setProjectActive(false)` ревертит `OpenDisputeOutstanding`, пока есть
+  незакрытый спор (счётчик `openDisputesByProject`). Мутация с удалением
+  `PendingRewardOutstanding` ловится инвариантом. S-8 обновлён.
+  Runtime `WorkRegistryV6`: 20 715 B (margin 3 861 B).
 - **2026-11-21 — п.9b: pendingReward по проекту и блокировка деактивации.**
   Добавлен running-sum `pendingRewardByProject` (`+=` при отложенной
   награде в `_payAuthorFromEscrow` и CANCELLED-ветке `resolveDispute`,

@@ -191,6 +191,11 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     ///      осталось бы без выделенного бэкинга. Проверяется инвариантом
     ///      invariant_PendingRewardBacked.
     mapping(uint256 => uint256) public pendingRewardByProject;
+    /// @dev Число незакрытых споров по проекту. Деактивация запрещена,
+    ///      пока оно > 0: разрешение спора после деактивации могло бы
+    ///      отложить награду проекту, который уже не имеет эскроу.
+    ///      Проверяется инвариантом invariant_DeactivationRespectsPendingReward.
+    mapping(uint256 => uint256) public openDisputesByProject;
 
     /// @dev Историческая метрика минта наград. При эскроу-модели награды
     ///      не минтится, поэтому остаётся 0; MAX_TOTAL_SUPPLY сохранён как
@@ -295,6 +300,9 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     /// @dev У проекта есть отложенные награды (pendingReward): деактивация
     ///      запрещена, пока автор не забрал их через claimReward.
     error PendingRewardOutstanding();
+    /// @dev У проекта есть незакрытый спор: деактивация запрещена, пока
+    ///      спор не разрешён или не отменён.
+    error OpenDisputeOutstanding();
 
     constructor(address _workToken, address _owner) Ownable(_owner) {
         if (_workToken == address(0)) revert ZeroAddress();
@@ -367,6 +375,9 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         // возврат эскроу владельцу оставил бы обязательство перед автором
         // без бэкинга. Включение (active == true) не блокируется.
         if (!active && pendingRewardByProject[projectId] > 0) revert PendingRewardOutstanding();
+        // Незакрытый спор тоже блокирует деактивацию: его разрешение
+        // после возврата эскроу могло бы отложить новую награду.
+        if (!active && openDisputesByProject[projectId] > 0) revert OpenDisputeOutstanding();
 
         p.active = active;
 
@@ -569,6 +580,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         if (w.author == address(0)) revert InvalidStatus();
 
         Project memory p = projects[w.projectId];
+        if (!p.active) revert ProjectInactive();
 
         // Депозит масштабируется от награды проекта
         if (msg.value != disputeDeposit(w.projectId)) revert WrongDeposit();
@@ -594,6 +606,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         d.priorStatus = w.status;
         d.deposit = msg.value;
         d.status = DisputeStatus.OPEN;
+        openDisputesByProject[w.projectId] += 1;
 
         w.status = WorkStatusV6.DISPUTED;
         emit DisputeOpened(disputeId, workId, msg.sender, reasonURI);
@@ -665,6 +678,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         d.status = DisputeStatus.CANCELLED;
 
         Work storage w = works[d.workId];
+        openDisputesByProject[w.projectId] -= 1;
         // Решения не было: возвращаем работу в исходное состояние
         w.status = (d.priorStatus == WorkStatusV6.APPROVED_PENDING)
             ? WorkStatusV6.APPROVED_PENDING
@@ -753,6 +767,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
             d.status = DisputeStatus.CANCELLED;
             _credit(d.initiator, winnerHalf);
             _credit(owner(), protocolShare);
+            openDisputesByProject[w.projectId] -= 1;
 
             if (d.priorStatus == WorkStatusV6.APPROVED_PENDING) {
                 if (w.escrow > 0) {
@@ -814,6 +829,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         }
 
         disputeResolved[d.workId] = true;
+        openDisputesByProject[w.projectId] -= 1;
         emit DisputeResolved(disputeId, d.status, d.votesForAuthor, d.votesForValidator);
     }
 

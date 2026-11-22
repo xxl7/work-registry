@@ -242,6 +242,19 @@ contract WorkRegistryHandler {
         _progressAll();
     }
 
+    /// @dev Включение/выключение проекта владельцем. Деактивация при
+    ///      непогашенном pendingReward должна ревертить
+    ///      PendingRewardOutstanding, поэтому после успешной деактивации
+    ///      pendingRewardByProject обязан быть нулевым.
+    function setProjectActive(uint256 seed) external {
+        bool active = seed % 2 == 0;
+
+        vm.prank(projectOwner);
+        try registry.setProjectActive(projectId, active) {} catch {}
+
+        _progressAll();
+    }
+
     /// @dev Вывод ETH-обязательств: проверяем, что totalPendingEth
     ///      уменьшается синхронно с pendingWithdrawals.
     function withdraw(uint256 seed) external {
@@ -470,6 +483,24 @@ contract WorkRegistryInvariantsTest is Test {
                 registry.pendingRewardByProject(pid),
                 sum,
                 "pendingRewardByProject != sum(pendingReward)"
+            );
+        }
+    }
+
+    /// @dev Деактивированный проект не может иметь непогашенных
+    ///      обязательств: setProjectActive(false) ревертит при
+    ///      pendingRewardByProject > 0. Инвариант проверяет это по всем
+    ///      проектам, а не только в unit-тесте.
+    function invariant_DeactivationRespectsPendingReward() public view {
+        uint256 projects = registry.projectCount();
+        for (uint256 pid = 0; pid < projects; pid++) {
+            (,,,, bool active,,,) = registry.projects(pid);
+            if (active) continue;
+
+            assertEq(
+                registry.pendingRewardByProject(pid),
+                0,
+                "inactive project keeps pending reward"
             );
         }
     }
