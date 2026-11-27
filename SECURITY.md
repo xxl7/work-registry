@@ -37,7 +37,33 @@
   fee-on-transfer реверт `TokenTransferShortfall`, обязательство сохраняется.
 - **Гейты mainnet:** S-1 (VRF вместо `blockhash`), S-11 (апгрейд/proxy) —
   V8; внешний арбитраж (Kleros/UMA), price feed — V7.
+## Mainnet-гейты (S-1, S-11) — постоянный чек-лист
 
+### S-1: VRF (Chainlink) — защита от манипуляции выбором жюри
+- **Статус:** GATE для mainnet. На testnet — blockhash (принято).
+- **Что:** `assignJury` использует `blockhash(seedBlock)`. Продюсер блока/
+  секвенсор может влиять на энтропию. На L2 окно 240 блоков (~8 мин) —
+  риск истечения seed.
+- **Фикс для mainnet:** Chainlink VRF v2.5. `openDispute` запрашивает
+  случайность, `fulfillRandomWords` (callback) выбирает жюри. Меняет
+  машину состояний спора (+стадия «ожидание оракула»), +~1000 B кода,
+  внешняя зависимость (LINK/ETH подписка).
+- **Проверять перед каждым mainnet-деплоем:** подключён VRF? Если нет —
+  зафиксировать письменное решение о принятии blockhash с ограничениями
+  (L1/finality, малый MAX_REWARD, keeper SLA).
+
+### S-11: Proxy (UUPS/Transparent) — защита от багов при обновлении
+- **Статус:** GATE для mainnet. На testnet — immutable (принято).
+- **Что:** `WorkRegistryV6` не proxy. Баг → новый деплой + миграция
+  состояния (проекты, работы, деньги, rep) + просьба пользователям
+  перейти на новый адрес. Дорого, риск ошибки при переносе.
+- **Фикс для mainnet:** UUPS или Transparent proxy (OpenZeppelin).
+  Пользователи обращаются к одному адресу, логика обновляется через
+  `upgradeTo`. Требует аккуратной раскладки storage-слотов (иначе
+  перезапись денег), admin = Safe + Timelock.
+- **Проверять перед каждым mainnet-деплоем:** proxy или immutable?
+  Если immutable — зафиксировать план миграции/экстренной остановки
+  (runbook) и возможность пользователям вывести средства.
 ---
 
 ## 1. Область действия
@@ -94,6 +120,25 @@ Owner — единственная привилегированная роль �
 мониторинг `RepGrantQueued` и `RepGranted`.
 
 ### 2.2. Администратор токена
+`WorkToken` использует `AccessControlDefaultAdminRules`:
+- `DEFAULT_ADMIN_ROLE` — у `initialAdmin` (Safe), двухэтапная передача
+  с timelock 3 дня.
+- `MINTER_ROLE` — **не выдаётся автоматически** (L-1); реестру не выдаётся
+  (эскроу-модель, S-2). Founder allocation 10M минтится в конструкторе
+  внутренним `_mint` и **не требует** `MINTER_ROLE`.
+
+**Testnet (принято):** `MINTER_ROLE` можно вообще не выдавать (рекомендуется,
+деплой-скрипт так и делает). Допустим явный `grantRole(MINTER_ROLE, …)`
+Safe/деплоеру только для тестовых минтов в пределах `totalMinted <= MAX_SUPPLY`
+(M-1).
+
+**Mainnet (GATE):** `MINTER_ROLE` должен быть **отозван у всех** после
+founder allocation (эскроу-модель S-2 не требует минта наград). Проверять
+перед каждым mainnet-деплоем:
+`token.hasRole(MINTER_ROLE, deployer) == false` и
+`token.hasRole(MINTER_ROLE, safe) == false` (если минт не нужен).
+Будущая эмиссия — только Safe + Timelock + публичное решение, с явным
+`grantRole` и последующим `revokeRole`.
 
 `WorkToken` использует `AccessControlDefaultAdminRules` (OZ v5):
 
