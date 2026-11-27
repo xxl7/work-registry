@@ -11,12 +11,16 @@ import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 /// @notice Реестр работ, репутации и споров с commit-reveal жюри.
 /// @dev Все ETH- и ERC20-выплаты — pull. Награды финансируются эскроу
 ///      владельца проекта в WORK, минта нет.
+///      S-3: спор проходит до 1 + MAX_APPEALS инстанций (3/5/7 арбитров);
+///      проигравшая сторона может апеллировать, внося удвоенный депозит.
 contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
     uint256 public constant VALIDATOR_REP    = 100;
     uint256 public constant MIN_JURY_REP     = 50;
+    /// @dev Базовый размер жюри (инстанция 0). Инстанция r => 3 + 2r.
     uint256 public constant JURY_SIZE        = 3;
+    uint256 public constant MAX_JURY_SIZE    = 7;
     uint256 public constant MAX_JURORS       = 200;
 
     uint256 public constant DISPUTE_WINDOW   = 24 hours;
@@ -34,11 +38,16 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     uint256 public constant REP_AUTHOR_OK    = 30;
     uint256 public constant REP_VALIDATOR_OK = 1;
 
-    uint256 public constant JUROR_STAKE      = 0.05 ether;
+    uint256 public constant JUROR_STAKE      = 0.5 ether;
     uint256 public constant COMMIT_WINDOW    = 2 days;
     uint256 public constant REVEAL_WINDOW    = 1 days;
-    uint256 public constant JUROR_REWARD_BPS = 5000;
+    /// @dev S-3: доля депозита инстанции, идущая жюри этой инстанции.
+    uint256 public constant JUROR_REWARD_BPS = 1000;
     uint256 public constant WINNER_SHARE_BPS = 5000;
+    /// @dev S-3: максимальное число апелляций (инстанции 0..MAX_APPEALS).
+    uint256 public constant MAX_APPEALS = 2;
+    /// @dev S-3: окно на апелляцию после решения инстанции.
+    uint256 public constant APPEAL_WINDOW = 2 days;
 
     uint256 public constant SEED_DELAY  = 5;
     uint256 public constant SEED_WINDOW = 240;
@@ -107,7 +116,16 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     ///      sybil-арбитров, чтобы перебирать состав жюри.
     mapping(address => uint256) public jurorJoinedBlock;
 
-    enum DisputeStatus { NONE, OPEN, RESOLVED_AUTHOR, RESOLVED_VALIDATOR, CANCELLED }
+    enum DisputeStatus {
+        NONE,
+        OPEN,
+        /// @dev S-3: инстанция решена, но решение не финально — идёт окно
+        ///      апелляции (RESOLVED_PENDING_APPEAL).
+        RESOLVED_PENDING_APPEAL,
+        RESOLVED_AUTHOR,
+        RESOLVED_VALIDATOR,
+        CANCELLED
+    }
 
     struct Dispute {
         uint256 workId;
@@ -122,8 +140,24 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         uint256 seedBlock;
         bool juryAssigned;
         WorkStatusV6 priorStatus;
+        /// @dev Депозит ТЕКУЩЕЙ инстанции.
         uint256 deposit;
-        address[JURY_SIZE] jury;
+        /// @dev Депозит инстанции 0 (база для расчёта апелляционного взноса).
+        uint256 baseDeposit;
+        /// @dev Текущая инстанция (0..MAX_APPEALS).
+        uint8   round;
+        /// @dev Кому уйдёт накопленный pot при финализации.
+        address winnerSide;
+        /// @dev Сторона, вправе подать апелляцию (проигравшая инстанцию).
+        address loser;
+        /// @dev Решение последней решённой инстанции.
+        bool    lastAuthorWins;
+        /// @dev Дедлайн апелляции после решения инстанции.
+        uint256 appealDeadline;
+        /// @dev Накоплено финальному победителю (winner-share + unallocated
+        ///      + слэш неявившихся по всем решённым инстанциям).
+        uint256 winnerAccrued;
+        address[] jury;
         mapping(address => bytes32) commits;
         mapping(address => bool) revealed;
         /// @dev За кого раскрыл голос арбитр (для выплаты только большинству).
@@ -154,9 +188,9 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     uint256 public openDisputeCount;
 
     uint256 public totalPendingEth;
-    /// @dev ETH, выведенный из оборота: слэш неявившихся арбитров,
-    ///      который не был возвращён инициатору. Остаётся на контракте,
-    ///      но не может быть выведен (F-9).
+    /// @dev ETH, выведенный из оборота: слэш неявившихся/меньшинства и
+    ///      протокольный cut, которые не были возвращены. Остаётся на
+    ///      контракте, но не может быть выведен.
     uint256 public burnedEth;
     uint256 public totalTokenObligations;
     /// @dev Незабикованная часть обязательств (Σ pendingReward): входит в
@@ -184,9 +218,11 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     event RewardEscrowRefunded(uint256 indexed projectId, uint256 amount);
     event RewardEscrowReturned(uint256 indexed workId, uint256 amount);
     event DisputeOpened(uint256 indexed disputeId, uint256 indexed workId, address indexed initiator, string reasonURI);
-    event JuryAssigned(uint256 indexed disputeId, address juror1, address juror2, address juror3);
+    event JuryAssigned(uint256 indexed disputeId, uint256 jurySize);
+    event DisputeAppealed(uint256 indexed disputeId, uint8 round, address indexed appellant, uint256 deposit, uint256 jurySize);
     event DisputeCancelled(uint256 indexed disputeId, uint256 refund);
     event DisputeResolved(uint256 indexed disputeId, DisputeStatus status, uint256 votesForAuthor, uint256 votesForValidator);
+    event DisputeFinalized(uint256 indexed disputeId, DisputeStatus status, uint256 winnerAccrued);
     event RepSlashed(address indexed user, uint256 amount);
     event JurorJoined(address indexed juror, uint256 stake);
     event JurorLeft(address indexed juror);
@@ -238,6 +274,9 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     error InsufficientRewardEscrow();
     error PendingRewardOutstanding();
     error OpenDisputeOutstanding();
+    error NoAppeal();
+    error AppealWindowClosed();
+    error AppealWindowOpen();
     error TokenTransferShortfall(uint256 received, uint256 expected);
 
     constructor(address _workToken, address _owner) Ownable(_owner) {
@@ -542,7 +581,10 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         d.seedBlock = block.number + SEED_DELAY;
         d.priorStatus = w.status;
         d.deposit = msg.value;
+        d.baseDeposit = msg.value;
+        d.round = 0;
         d.status = DisputeStatus.OPEN;
+        d.jury = new address[](_jurySizeForRound(0));
         openDisputesByProject[w.projectId] += 1;
         openDisputeCount += 1;
         lastSeedBlock = d.seedBlock;
@@ -565,6 +607,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
 
         Work storage w = works[d.workId];
         address pOwner = projects[w.projectId].owner;
+        uint256 s = d.jury.length;
 
         uint256 poolSize = activeJurors.length;
         address[] memory eligible = new address[](poolSize);
@@ -578,11 +621,11 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
             }
             unchecked { ++i; }
         }
-        if (eligibleCount < JURY_SIZE) revert NotEnoughJurors();
+        if (eligibleCount < s) revert NotEnoughJurors();
 
-        uint256 rnd = uint256(keccak256(abi.encodePacked(blockHash, disputeId, address(this))));
+        uint256 rnd = uint256(keccak256(abi.encodePacked(blockHash, disputeId, d.round, address(this))));
 
-        for (uint256 i; i < JURY_SIZE;) {
+        for (uint256 i; i < s;) {
             rnd = uint256(keccak256(abi.encodePacked(rnd, i)));
             uint256 j = i + (rnd % (eligibleCount - i));
 
@@ -599,7 +642,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         d.commitDeadline = block.timestamp + COMMIT_WINDOW;
         d.revealDeadline = d.commitDeadline + REVEAL_WINDOW;
 
-        emit JuryAssigned(disputeId, d.jury[0], d.jury[1], d.jury[2]);
+        emit JuryAssigned(disputeId, s);
     }
 
     function cancelDispute(uint256 disputeId) external nonReentrant {
@@ -611,10 +654,10 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         uint256 seedBlock = d.seedBlock;
         bool seedExpired = block.number > seedBlock + SEED_WINDOW;
         if (!seedExpired) {
-            // F-6: если после фильтра кандидатов меньше JURY_SIZE, ждать
+            // F-6: если после фильтра кандидатов меньше размера жюри, ждать
             // SEED_WINDOW бессмысленно — жюри уже не соберётся.
             address pOwner = projects[w.projectId].owner;
-            bool lowEligible = block.number > seedBlock && _eligibleCount(d, w, pOwner) < JURY_SIZE;
+            bool lowEligible = block.number > seedBlock && _eligibleCount(d, w, pOwner) < d.jury.length;
             if (!lowEligible) revert DisputeWindowOpen();
         }
 
@@ -632,6 +675,8 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
             if (d.priorStatus == WorkStatusV6.REJECTED) projectLastRejectWindowEnd[w.projectId] = newEnd;
         }
 
+        // Возвращается только депозит текущей инстанции; взносы прошлых
+        // инстанций уже распределены/сожжены при их решении.
         _credit(d.initiator, d.deposit);
         emit DisputeCancelled(disputeId, d.deposit);
     }
@@ -667,6 +712,9 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         emit VoteRevealed(disputeId, msg.sender, supportAuthor);
     }
 
+    /// @notice S-3: решение инстанции. Для решённого исхода статус становится
+    ///      RESOLVED_PENDING_APPEAL (если ещё есть инстанции) — выплаты
+    ///      фиксируются только в finalizeDispute. Недобор/ничья терминальны.
     function resolveDispute(uint256 disputeId) external nonReentrant {
         Dispute storage d = disputes[disputeId];
         if (d.status != DisputeStatus.OPEN) revert DisputeNotOpen();
@@ -678,32 +726,24 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         Project storage p = projects[w.projectId];
 
         uint256 totalVotes = d.votesForAuthor + d.votesForValidator;
-        uint256 winnerHalf = (d.deposit * WINNER_SHARE_BPS) / 10_000;
-        uint256 jurorPool = (d.deposit * JUROR_REWARD_BPS) / 10_000;
-
         bool authorWins = d.votesForAuthor > d.votesForValidator;
         bool decided = totalVotes >= 2 && d.votesForAuthor != d.votesForValidator;
 
-        // F-14: экономический победитель. При победе валидатора на
-        // APPROVED_PENDING выигрывает владелец проекта (инициатор спора),
-        // иначе — отклонивший валидатор.
-        address winner = authorWins
-            ? w.author
-            : (d.priorStatus == WorkStatusV6.APPROVED_PENDING ? p.owner : w.validatorOf);
-
-        uint256 unallocated = _settleJury(d, decided, authorWins, winner, jurorPool, winnerHalf);
+        (uint256 paid, uint256 jurorPool) = _settleRound(d, decided, authorWins);
 
         if (!decided) {
             d.status = DisputeStatus.CANCELLED;
             openDisputesByProject[w.projectId] -= 1;
             openDisputeCount -= 1;
 
+            uint256 winnerHalf = (d.deposit * WINNER_SHARE_BPS) / 10_000;
+            uint256 house = d.deposit - winnerHalf - jurorPool;
+            uint256 unallocated = jurorPool - paid;
+
             if (totalVotes < 2) {
-                // Жюри не явилось. F-12: инициатору возвращается unallocated,
-                // а слэш неявившихся компенсирует не более winnerHalf (учтён
-                // в _settleJury) — симметрично для totalVotes == 0 и == 1.
-                // F-16/F-1: потерянный winnerHalf учитывается как сожжённый.
-                burnedEth += winnerHalf;
+                // Жюри не явилось: инициатору — unallocated, winner-share и
+                // протокольный cut сжигаются (симметрично F-9/F-12/F-16).
+                burnedEth += winnerHalf + house;
                 _credit(d.initiator, unallocated);
                 w.status = d.priorStatus;
                 uint256 newEnd = block.timestamp + DISPUTE_WINDOW;
@@ -713,13 +753,12 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
                 return;
             }
 
-            // Ничья 1-1: одобрение/отклонение остаётся в силе.
-            // F-2/F-16: unallocated сжигается (не owner()).
-            burnedEth += unallocated;
+            // Ничья: одобрение/отклонение остаётся в силе; инициатору —
+            // winner-share, unallocated и cut сжигаются (F-2/F-16).
+            burnedEth += unallocated + house;
             _credit(d.initiator, winnerHalf);
             if (d.priorStatus == WorkStatusV6.APPROVED_PENDING) {
                 _grantApprovalRep(d.workId, true);
-                // На APPROVED_PENDING escrow всегда зарезервирован (> 0).
                 _releaseEscrow(d.workId);
             } else {
                 w.status = WorkStatusV6.REJECTED;
@@ -728,6 +767,79 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
             emit DisputeResolved(disputeId, DisputeStatus.CANCELLED, d.votesForAuthor, d.votesForValidator);
             return;
         }
+
+        // Решено: фиксируем сторону-победителя и сторону, которая может
+        // апеллировать (проигравшая инстанцию).
+        address validatorSide = (d.priorStatus == WorkStatusV6.APPROVED_PENDING) ? p.owner : w.validatorOf;
+        d.winnerSide = authorWins ? w.author : validatorSide;
+        d.loser = authorWins ? validatorSide : w.author;
+        d.lastAuthorWins = authorWins;
+
+        if (d.round >= MAX_APPEALS) {
+            // Апелляции исчерпаны — решение финально.
+            _finalize(disputeId, d);
+            return;
+        }
+
+        d.status = DisputeStatus.RESOLVED_PENDING_APPEAL;
+        d.appealDeadline = block.timestamp + APPEAL_WINDOW;
+        emit DisputeResolved(disputeId, DisputeStatus.RESOLVED_PENDING_APPEAL, d.votesForAuthor, d.votesForValidator);
+    }
+
+    /// @notice S-3: апелляция проигравшей стороны. Пересоздаёт жюри большего
+    ///      размера (3 -> 5 -> 7) с новым seed/commit/reveal; взнос —
+    ///      `baseDeposit * 2^newRound`, он становится депозитом инстанции.
+    function appeal(uint256 disputeId) external payable nonReentrant {
+        Dispute storage d = disputes[disputeId];
+        if (d.status != DisputeStatus.RESOLVED_PENDING_APPEAL) revert DisputeNotOpen();
+        if (d.round >= MAX_APPEALS) revert NoAppeal();
+        if (block.timestamp > d.appealDeadline) revert AppealWindowClosed();
+        if (msg.sender != d.loser) revert NotAuthorOrOwner();
+
+        uint256 newRound = uint256(d.round) + 1;
+        uint256 cost = d.baseDeposit * (1 << newRound);
+        if (msg.value != cost) revert WrongDeposit();
+
+        // Сбрасываем голосование прошлой инстанции.
+        uint256 oldSize = d.jury.length;
+        for (uint256 i; i < oldSize;) {
+            address juror = d.jury[i];
+            delete d.commits[juror];
+            delete d.revealed[juror];
+            delete d.revealedAuthor[juror];
+            unchecked { ++i; }
+        }
+
+        d.round = uint8(newRound);
+        d.deposit = cost;
+        d.votesForAuthor = 0;
+        d.votesForValidator = 0;
+        d.jury = new address[](_jurySizeForRound(newRound));
+        d.juryAssigned = false;
+        d.seedBlock = block.number + SEED_DELAY;
+        d.status = DisputeStatus.OPEN;
+        d.appealDeadline = 0;
+        lastSeedBlock = d.seedBlock;
+
+        emit DisputeAppealed(disputeId, d.round, msg.sender, cost, d.jury.length);
+    }
+
+    /// @notice S-3: финализация решения, если апелляций больше не будет.
+    function finalizeDispute(uint256 disputeId) external nonReentrant {
+        Dispute storage d = disputes[disputeId];
+        if (d.status != DisputeStatus.RESOLVED_PENDING_APPEAL) revert DisputeNotOpen();
+        if (d.round < MAX_APPEALS && block.timestamp <= d.appealDeadline) revert AppealWindowOpen();
+        _finalize(disputeId, d);
+    }
+
+    /// @dev Терминальное применение последнего решения: escrow/rep/слэш и
+    ///      выплата накопленного winnerAccrued финальному победителю.
+    function _finalize(uint256 disputeId, Dispute storage d) internal {
+        Work storage w = works[d.workId];
+        Project storage p = projects[w.projectId];
+        bool authorWins = d.lastAuthorWins;
+        uint256 pot = d.winnerAccrued;
+        d.winnerAccrued = 0;
 
         if (authorWins) {
             d.status = DisputeStatus.RESOLVED_AUTHOR;
@@ -742,7 +854,6 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
             } else {
                 _payAuthorFromEscrow(d.workId, p.reward, true);
             }
-            _credit(w.author, winnerHalf);
         } else {
             d.status = DisputeStatus.RESOLVED_VALIDATOR;
             w.status = WorkStatusV6.REJECTED;
@@ -759,16 +870,13 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
                 p.rewardEscrow += amount;
                 emit RewardEscrowReturned(d.workId, amount);
             }
-
-            _credit(winner, winnerHalf);
         }
-        // F-14: нераспределённый остаток уходит экономическому победителю.
-        _credit(winner, unallocated);
+
+        _credit(d.winnerSide, pot);
 
         disputeResolved[d.workId] = true;
         // F-7: решение по REJECTED-работе терминально. Сбрасываем окно,
-        // только если оно последнее по проекту: более поздняя отклонённая
-        // работа сохраняет своё право на спор и не должна блокироваться.
+        // только если оно последнее по проекту.
         if (
             d.priorStatus == WorkStatusV6.REJECTED
                 && projectLastRejectWindowEnd[w.projectId] == workDisputeWindowEnd[d.workId]
@@ -778,29 +886,25 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         openDisputesByProject[w.projectId] -= 1;
         openDisputeCount -= 1;
         emit DisputeResolved(disputeId, d.status, d.votesForAuthor, d.votesForValidator);
+        emit DisputeFinalized(disputeId, d.status, pot);
     }
 
-    /// @dev Разблокировка стейков, слэш неявившихся и выплата жюри.
-    ///      F-2: слэш и unallocated идут победившей стороне; при CANCELLED
-    ///      (нет решения) слэш сжигается, unallocated возвращается вызывающим.
-    ///      F-9/F-12: при недоборе (totalVotes < 2, включая 1 reveal) часть
-    ///      слэша возвращается инициатору не более winnerHalf, остаток — в
-    ///      burnedEth; при ничьей 1-1 весь слэш неявившегося уходит в burnedEth.
-    ///      F-14: слэш победившей стороне начисляется на winner (на
-    ///      APPROVED_PENDING при победе валидатора — владельцу проекта).
-    function _settleJury(
-        Dispute storage d,
-        bool decided,
-        bool authorWins,
-        address winner,
-        uint256 jurorPool,
-        uint256 winnerHalf
-    ) internal returns (uint256 unallocated) {
+    /// @dev Расчёт одной инстанции: разблокировка стейков, слэш и выплата
+    ///      жюри. decided: слэш неявившихся и (deposit - выплаты) копятся
+    ///      финальному победителю; раскрывший против большинства теряет весь
+    ///      стейк в burnedEth (S-3). Протокольный cut (deposit - winnerHalf -
+    ///      jurorPool) сжигается.
+    function _settleRound(Dispute storage d, bool decided, bool authorWins)
+        internal
+        returns (uint256 paid, uint256 jurorPool)
+    {
+        uint256 jurySize = d.jury.length;
+        jurorPool = (d.deposit * JUROR_REWARD_BPS) / 10_000;
+        uint256 winnerHalf = (d.deposit * WINNER_SHARE_BPS) / 10_000;
         uint256 majorityCount;
-        uint256 totalVotes = d.votesForAuthor + d.votesForValidator;
-        uint256 initiatorRebate = winnerHalf;
+        uint256 winnerSlashes;
 
-        for (uint256 i; i < JURY_SIZE;) {
+        for (uint256 i; i < jurySize;) {
             address juror = d.jury[i];
             uint256 locked = lockedStakes[juror];
             if (locked < JUROR_STAKE) revert StakeAccountingError();
@@ -814,29 +918,29 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
                 _removeJuror(juror);
 
                 if (decided) {
-                    _credit(winner, stake);
-                } else if (totalVotes < 2) {
-                    uint256 toInitiator = stake < initiatorRebate ? stake : initiatorRebate;
-                    if (toInitiator > 0) {
-                        initiatorRebate -= toInitiator;
-                        _credit(d.initiator, toInitiator);
-                    }
-                    burnedEth += stake - toInitiator;
+                    winnerSlashes += stake;
                 } else {
-                    // Ничья 1-1: стейк неявившегося не достаётся никому.
+                    // Недобор/ничья: стейк неявившегося сжигается.
                     burnedEth += stake;
                 }
                 emit JurorSlashed(juror, stake);
-            } else if (decided && d.revealedAuthor[juror] == authorWins) {
+            } else if (decided && d.revealedAuthor[juror] != authorWins) {
+                // S-3: раскрывший против большинства теряет весь стейк.
+                uint256 stake = jurorStake[juror];
+                jurorStake[juror] = 0;
+                isJuror[juror] = false;
+                _removeJuror(juror);
+                burnedEth += stake;
+                emit JurorSlashed(juror, stake);
+            } else if (decided) {
                 majorityCount++;
             }
             unchecked { ++i; }
         }
 
-        uint256 paid;
         if (decided) {
             uint256 per = jurorPool / majorityCount;
-            for (uint256 i; i < JURY_SIZE;) {
+            for (uint256 i; i < jurySize;) {
                 address juror = d.jury[i];
                 if (d.revealed[juror] && d.revealedAuthor[juror] == authorWins) {
                     paid += per;
@@ -844,9 +948,13 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
                 }
                 unchecked { ++i; }
             }
+            // Победителю: winner-share + нераспределённый jurorPool + слэш
+            // неявившихся. Протокольный cut выводится из оборота.
+            d.winnerAccrued += winnerHalf + (jurorPool - paid) + winnerSlashes;
+            burnedEth += d.deposit - winnerHalf - jurorPool;
         } else {
-            uint256 per = jurorPool / JURY_SIZE;
-            for (uint256 i; i < JURY_SIZE;) {
+            uint256 per = jurorPool / jurySize;
+            for (uint256 i; i < jurySize;) {
                 address juror = d.jury[i];
                 if (d.revealed[juror]) {
                     paid += per;
@@ -855,7 +963,6 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
                 unchecked { ++i; }
             }
         }
-        unallocated = jurorPool - paid;
     }
 
     // =====================================================================
@@ -886,8 +993,18 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     // =====================================================================
     // ВНУТРЕННИЕ
     // =====================================================================
+    function _jurySizeForRound(uint256 round) internal pure returns (uint256) {
+        // 3 + 2*round: инстанции 0/1/2 => 3/5/7 арбитров.
+        return JURY_SIZE + 2 * round;
+    }
+
     function _isSelectedJuror(Dispute storage d, address who) internal view returns (bool) {
-        return who == d.jury[0] || who == d.jury[1] || who == d.jury[2];
+        uint256 s = d.jury.length;
+        for (uint256 i; i < s;) {
+            if (who == d.jury[i]) return true;
+            unchecked { ++i; }
+        }
+        return false;
     }
 
     function _isStakeholder(address candidate, Work storage w, address pOwner, address initiator)
@@ -1066,14 +1183,13 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         return _depositAt(projects[projectId].reward);
     }
 
-    /// @notice Экономика спора. Награда жюри делится только между
-    ///      раскрывшими за большинство (в решении 2-1 это jurorPool / 2).
-    ///      Стейк раскрывшего не под риском (слэш только за нераскрытие),
-    ///      поэтому в цене подкупа JUROR_STAKE не учитывается.
-    ///      #7: breakevenReward убран — это была константа MIN_DISPUTE_DEPOSIT,
-    ///      не зависящая от reward и вводившая в заблуждение. Точка
-    ///      окупаемости подкупа зависит от reward и курса WORK/ETH; её должен
-    ///      вычислять вызывающий из deposit/jurorPool/jurorPayout.
+    /// @notice Взнос за апелляцию из инстанции `round` в `round+1`:
+    ///      `baseDeposit * 2^(round+1)`.
+    function appealDeposit(uint256 projectId, uint256 round) public view returns (uint256) {
+        return _depositAt(projects[projectId].reward) * (1 << (round + 1));
+    }
+
+    /// @notice Экономика инстанции 0 спора.
     function disputeEconomics(uint256 projectId)
         public
         view
@@ -1084,19 +1200,17 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         jurorPayout = jurorPool / 2;
     }
 
-    /// @notice #7: порог `reward`, выше которого подкуп 2 из 3 арбитров
-    ///      экономически выгоден инициатору (при допущении 1 WORK == 1 ETH).
-    ///      Это НЕ константа: `bribeCost` растёт с `reward`, так как депозит
-    ///      спора масштабируется от награды. Формула:
-    ///          bribeCost = 2 * jurorPayout + deposit / 2
-    ///      При `reward > bribeCost` подкуп выгоден; `reward <= bribeCost` —
-    ///      нет. Для текущих параметров `bribeCost == deposit`
-    ///      (= clamp(0.5% * reward, 0.01 ETH, 5 ETH)), так как
-    ///      `2 * jurorPayout = deposit / 2`.
+    /// @notice S-3: нижняя оценка суммарной цены подкупа с учётом апелляций.
+    ///      Одна инстанция: `2 * jurorPayout + deposit / 2` (подкуп большинства
+    ///      + отказ инициатора от своей доли). Апелляций может быть
+    ///      `MAX_APPEALS`, поэтому итог умножается на `MAX_APPEALS + 1`
+    ///      (0 -> 1x, 1 -> 2x, 2 -> 3x). Не константа; при допущении
+    ///      `1 WORK == 1 ETH`.
     function disputeBreakeven(uint256 projectId) public view returns (uint256 bribeCost) {
-        uint256 deposit = _depositAt(projects[projectId].reward);
-        uint256 jurorPayout = (deposit * JUROR_REWARD_BPS) / 10_000 / 2;
-        bribeCost = 2 * jurorPayout + deposit / 2;
+        uint256 base = _depositAt(projects[projectId].reward);
+        // perInstance = 2 * jurorPayout + deposit/2 = base*(2*BPS+10000)/20000;
+        // итог умножен на число инстанций (MAX_APPEALS + 1).
+        bribeCost = (base * (2 * JUROR_REWARD_BPS + 10_000) * (MAX_APPEALS + 1)) / 20_000;
     }
 
     function _depositAt(uint256 reward) internal pure returns (uint256) {
@@ -1106,12 +1220,24 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         return scaled;
     }
 
-    function getJury(uint256 disputeId) external view returns (address[JURY_SIZE] memory) {
+    function getJury(uint256 disputeId) external view returns (address[] memory) {
         return disputes[disputeId].jury;
     }
 
     function disputeSeedBlock(uint256 disputeId) external view returns (uint256) {
         return disputes[disputeId].seedBlock;
+    }
+
+    function disputeRound(uint256 disputeId) external view returns (uint8) {
+        return disputes[disputeId].round;
+    }
+
+    function disputeJurySize(uint256 disputeId) external view returns (uint256) {
+        return disputes[disputeId].jury.length;
+    }
+
+    function disputeAppealDeadline(uint256 disputeId) external view returns (uint256) {
+        return disputes[disputeId].appealDeadline;
     }
 
     function disputeState(uint256 disputeId)

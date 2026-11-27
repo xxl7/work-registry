@@ -186,10 +186,10 @@ contract WorkRegistryHandler {
     }
 
     function _commitAll(uint256 did, uint256 mode, bool supportAuthor) internal {
-        address[3] memory jury = registry.getJury(did);
+        address[] memory jury = registry.getJury(did);
         bytes32 salt = keccak256(abi.encodePacked("salt", did));
         uint256 pattern = mode % 5;
-        for (uint256 i = 0; i < 3; i++) {
+        for (uint256 i = 0; i < jury.length; i++) {
             bool support = _supportAt(pattern, i, supportAuthor);
             vm.prank(jury[i]);
             try registry.commitVote(did, keccak256(abi.encodePacked(support, salt, did, jury[i]))) {}
@@ -198,11 +198,11 @@ contract WorkRegistryHandler {
     }
 
     function _revealSome(uint256 did, uint256 mode, bool supportAuthor) internal {
-        address[3] memory jury = registry.getJury(did);
+        address[] memory jury = registry.getJury(did);
         bytes32 salt = keccak256(abi.encodePacked("salt", did));
         uint256 pattern = mode % 5;
         uint256 reveals = pattern == 0 || pattern == 1 ? 3 : pattern == 2 ? 2 : pattern == 3 ? 1 : 0;
-        for (uint256 i = 0; i < reveals; i++) {
+        for (uint256 i = 0; i < reveals && i < jury.length; i++) {
             vm.prank(jury[i]);
             try registry.revealVote(did, _supportAt(pattern, i, supportAuthor), salt) {} catch {}
         }
@@ -223,6 +223,21 @@ contract WorkRegistryHandler {
 
         if (block.timestamp <= revealDeadline) vm.warp(revealDeadline + 1);
         try registry.resolveDispute(did) {} catch {}
+
+        _progressAll();
+    }
+
+    /// @dev S-3: финализация отложенного решения (промотав окно апелляции).
+    function finalizeDispute(uint256 disputeSeed) external {
+        (bool ok, uint256 did) = _disputeAt(disputeSeed);
+        if (!ok) return;
+
+        (WorkRegistryV6.DisputeStatus st, , , , ) = registry.disputeState(did);
+        if (st != WorkRegistryV6.DisputeStatus.RESOLVED_PENDING_APPEAL) return;
+
+        uint256 dl = registry.disputeAppealDeadline(did);
+        if (block.timestamp <= dl) vm.warp(dl + 1);
+        try registry.finalizeDispute(did) {} catch {}
 
         _progressAll();
     }
@@ -447,13 +462,13 @@ contract WorkRegistryInvariantsTest is Test {
         registry.addValidator(projectId, validator);
 
         vm.prank(j1);
-        registry.becomeJuror{value: 0.05 ether}();
+        registry.becomeJuror{value: 0.5 ether}();
         vm.prank(j2);
-        registry.becomeJuror{value: 0.05 ether}();
+        registry.becomeJuror{value: 0.5 ether}();
         vm.prank(j3);
-        registry.becomeJuror{value: 0.05 ether}();
+        registry.becomeJuror{value: 0.5 ether}();
         vm.prank(j4);
-        registry.becomeJuror{value: 0.05 ether}();
+        registry.becomeJuror{value: 0.5 ether}();
 
         // Арбитры должны успеть «состариться»: assignJury берёт только тех,
         // кто вступил строго до блока openDispute (защита от post-seed grind).
@@ -662,7 +677,7 @@ contract WorkRegistryEscrowShortfallFuzzTest is Test {
         vm.setBlockhash(sb, keccak256(abi.encodePacked("seed", did)));
         reg.assignJury(did);
 
-        address[3] memory jury = reg.getJury(did);
+        address[] memory jury = reg.getJury(did);
         bytes32 salt = keccak256("salt");
         for (uint256 i = 0; i < 3; i++) {
             vm.prank(jury[i]);
@@ -677,6 +692,12 @@ contract WorkRegistryEscrowShortfallFuzzTest is Test {
 
         // Главная проверка: решение не ревертит из-за нехватки эскроу.
         reg.resolveDispute(did);
+        // S-3: решение отложено до финализации (окно апелляции).
+        (WorkRegistryV6.DisputeStatus dSt, , , , ) = reg.disputeState(did);
+        if (dSt == WorkRegistryV6.DisputeStatus.RESOLVED_PENDING_APPEAL) {
+            vm.warp(reg.disputeAppealDeadline(did) + 1);
+            reg.finalizeDispute(did);
+        }
 
         (,,,, WorkRegistryV6.WorkStatusV6 st,,,) = reg.works(wid);
         assertEq(uint256(st), uint256(WorkRegistryV6.WorkStatusV6.APPROVED), "work not APPROVED");
@@ -761,12 +782,12 @@ contract WorkRegistryEscrowShortfallFuzzTest is Test {
         reg.addValidator(pid, validator);
 
         vm.prank(j1);
-        reg.becomeJuror{value: 0.05 ether}();
+        reg.becomeJuror{value: 0.5 ether}();
         vm.prank(j2);
-        reg.becomeJuror{value: 0.05 ether}();
+        reg.becomeJuror{value: 0.5 ether}();
         vm.prank(j3);
-        reg.becomeJuror{value: 0.05 ether}();
+        reg.becomeJuror{value: 0.5 ether}();
         vm.prank(j4);
-        reg.becomeJuror{value: 0.05 ether}();
+        reg.becomeJuror{value: 0.5 ether}();
     }
 }
