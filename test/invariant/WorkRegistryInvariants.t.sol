@@ -414,7 +414,7 @@ contract WorkRegistryInvariantsTest is Test {
     uint256 projectId;
 
     function setUp() public {
-        token = new WorkToken(address(this));
+        token = new WorkToken(address(this), address(this));
         registry = new WorkRegistryV6(address(token), address(this));
 
         registry.queueRepGrant(validator, 100);
@@ -710,7 +710,7 @@ contract WorkRegistryEscrowShortfallFuzzTest is Test {
     }
 
     function _deployWorld(uint8 mode) internal returns (WorkRegistryV6 reg, uint256 pid) {
-        WorkToken wt = new WorkToken(address(this));
+        WorkToken wt = new WorkToken(address(this), address(this));
         reg = new WorkRegistryV6(address(wt), address(this));
         pid = _seedWorld(reg, wt);
 

@@ -19,7 +19,7 @@ contract WorkRegistryTest is Test {
 
     function setUp() public {
         // 1. Токен: 10M уходят на founder (в тесте — просто адрес)
-        token = new WorkToken(founder);
+        token = new WorkToken(address(this), founder);
 
         // 2. Registry
         registry = new WorkRegistryV2(address(token), treasury);

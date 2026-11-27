@@ -25,7 +25,7 @@ contract WorkRegistryV4Test is Test {
 
     function setUp() public {
         vm.startPrank(owner);
-        token = new WorkToken(owner);
+        token = new WorkToken(owner, owner);
         registry = new WorkRegistryV4(address(token), owner);
         
         // Выдаем роль минтера контракту

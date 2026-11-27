@@ -1084,6 +1084,21 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         jurorPayout = jurorPool / 2;
     }
 
+    /// @notice #7: порог `reward`, выше которого подкуп 2 из 3 арбитров
+    ///      экономически выгоден инициатору (при допущении 1 WORK == 1 ETH).
+    ///      Это НЕ константа: `bribeCost` растёт с `reward`, так как депозит
+    ///      спора масштабируется от награды. Формула:
+    ///          bribeCost = 2 * jurorPayout + deposit / 2
+    ///      При `reward > bribeCost` подкуп выгоден; `reward <= bribeCost` —
+    ///      нет. Для текущих параметров `bribeCost == deposit`
+    ///      (= clamp(0.5% * reward, 0.01 ETH, 5 ETH)), так как
+    ///      `2 * jurorPayout = deposit / 2`.
+    function disputeBreakeven(uint256 projectId) public view returns (uint256 bribeCost) {
+        uint256 deposit = _depositAt(projects[projectId].reward);
+        uint256 jurorPayout = (deposit * JUROR_REWARD_BPS) / 10_000 / 2;
+        bribeCost = 2 * jurorPayout + deposit / 2;
+    }
+
     function _depositAt(uint256 reward) internal pure returns (uint256) {
         uint256 scaled = (reward * DISPUTE_DEPOSIT_BPS) / 10_000;
         if (scaled < MIN_DISPUTE_DEPOSIT) return MIN_DISPUTE_DEPOSIT;

@@ -16,7 +16,7 @@ contract Deploy is Script {
         VestingWallet vesting = new VestingWallet(deployer, uint64(block.timestamp), uint64(365 days));
 
         // 2. WorkToken: 10M уходят на vesting
-        WorkToken token = new WorkToken(address(vesting));
+        WorkToken token = new WorkToken(deployer, address(vesting));
 
         // 3. WorkRegistryV2
         WorkRegistryV2 registry = new WorkRegistryV2(address(token), treasury);

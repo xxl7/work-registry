@@ -68,16 +68,23 @@ Owner — единственная привилегированная роль �
 
 ### 2.2. Администратор токена
 
-`WorkToken` использует `AccessControl`:
+`WorkToken` использует `AccessControlDefaultAdminRules` (OZ v5):
 
-- `DEFAULT_ADMIN_ROLE` — у деплоера; может выдавать/отзывать `MINTER_ROLE`;
-- `MINTER_ROLE` — только у деплоера на момент деплоя; реестру **не
+- `DEFAULT_ADMIN_ROLE` — у `initialAdmin` из конструктора; передаётся только
+  двухэтапно (`beginDefaultAdminTransfer` → `acceptDefaultAdminTransfer`) с
+  timelock `ADMIN_TRANSFER_DELAY = 3 days`;
+- `MINTER_ROLE` — **не выдаётся автоматически**, только явным
+  `grantRole(MINTER_ROLE, ...)` от `DEFAULT_ADMIN_ROLE`; реестру **не
   выдаётся**, потому что награды финансируются эскроу, а не минтом;
+- эмиссия ограничена по кумулятиву: `mint` проверяет
+  `totalMinted + amount <= MAX_SUPPLY` (M-1), где `totalMinted` включает
+  founder-аллокацию и **не** уменьшается при `burn`; `ERC20Capped` оставлен
+  как defense-in-depth;
 - founder allocation 10M заминчена в `VestingWallet` на 12 месяцев.
 
 **Testnet:** допустимо.
-**Mainnet (gate):** admin = Safe/Timelock; `MINTER_ROLE` отозван у деплоера
-сразу после деплоя (минт не нужен никому), либо оставлен только под
+**Mainnet (gate):** `initialAdmin` = Safe/Timelock; `MINTER_ROLE` отозван у
+деплоера сразу после деплоя (минт не нужен никому), либо оставлен только под
 мультисиг для будущих решений об эмиссии.
 
 ### 2.3. Владелец проекта
@@ -366,15 +373,23 @@ jurorPayout (большинство, 2-1)          = jurorPool / 2 = deposit / 4
 `JURY_SIZE` при решении; деление на всех раскрывших применяется только в
 ветке отмены.
 
-**Почему нет `breakevenReward` (V6.7 / #7):** прежнее поле возвращало
-константу `MIN_DISPUTE_DEPOSIT = 0.01 ETH`, не зависящую от `reward`, что
-вводило в заблуждение. Точка окупаемости подкупа — решение уравнения
-`reward = 2 * jurorPayout + deposit/2` при конкретном `reward` (и курсе
-WORK/ETH); её должен вычислять вызывающий из трёх возвращаемых значений.
-При `reward` выше этой точки подкуп двух арбитров экономически выгоден;
-0.5% депозита это не предотвращает. Дополнительно: жюри публично после
-`assignJury`, что даёт 2 дня на контакт с арбитрами; `JUROR_STAKE`
-всего 0.05 ETH, но стейк раскрывшего не теряется.
+**Порог подкупа как функция `reward` (V6.7 / #7):** вместо константы
+контракт предоставляет view `disputeBreakeven(projectId) → bribeCost`:
+
+```
+deposit     = clamp(0.5% * reward, 0.01 ETH, 5 ETH)
+jurorPayout = deposit * JUROR_REWARD_BPS / 10_000 / 2 = deposit / 4
+bribeCost   = 2 * jurorPayout + deposit / 2 = deposit
+```
+
+`bribeCost` — порог по `reward`: при `reward > bribeCost` подкуп двух
+арбитров окупается (при допущении 1 WORK == 1 ETH); при `reward <= bribeCost`
+— нет. Прежнее поле-константа `breakevenReward = MIN_DISPUTE_DEPOSIT`
+вводило в заблуждение и удалено. При текущих параметрах `bribeCost == deposit`,
+т.е. **0.01 / 0.5 / 5 ETH** для reward **1 / 100 / 1000 ETH**. 0.5% депозита
+подкуп не предотвращает. Дополнительно: жюри публично после `assignJury`
+(2 дня на контакт); `JUROR_STAKE` всего 0.05 ETH, но стейк раскрывшего не
+теряется.
 
 **Допущение (E-3):** `reward` в WORK, депозит и стейк в ETH; формулы валидны
 только при `1 WORK == 1 ETH`. При реальном курсе порог выгодности подкупа
@@ -789,6 +804,20 @@ Safe harbor: исследование в рамках testnet и без вред
 
 ## 10. Changelog
 
+- **2026-11-27 — V6.8 (P14): WorkToken M-1/M-2/L-1/I-1 + disputeBreakeven (#7).**
+  WorkToken: `AccessControl` → `AccessControlDefaultAdminRules` (двухэтапная
+  передача `DEFAULT_ADMIN_ROLE` + timelock `ADMIN_TRANSFER_DELAY = 3 days`,
+  M-2); конструктор `(address initialAdmin, address founderVesting)` с
+  проверкой нулевых адресов и custom error `ZeroAddress` (L-1, I-1);
+  `MINTER_ROLE` больше не выдаётся автоматически; добавлен `totalMinted`
+  (running-sum, стартует с `FOUNDER_ALLOCATION`), `mint` ревертит
+  `MintCapExceeded` при превышении `MAX_SUPPLY` — повторный минт сожжённых
+  запрещён (M-1), `ERC20Capped` оставлен defense-in-depth. L-2/I-2 не
+  фиксим. WorkRegistryV6: добавлен view `disputeBreakeven(projectId)` —
+  `2*jurorPayout + deposit/2`, функция от `reward`, не константа (#7).
+  Новые тесты: `test/WorkToken.t.sol` (M-1, M-2, L-1, I-1),
+  `test_DisputeBreakeven`. Обновлены все call-site конструктора. S-3 и
+  раздел 2.2 обновлены.
 - **2026-11-27 — V6.7: A-2/#4, A-6, #7, A-4 (остаточные дефекты).**
   A-2/#4: `leaveJuror` заблокирован на весь `SEED_WINDOW` после
   `lastSeedBlock` (было `SEED_DELAY + 1`), закрывая grinding состава жюри
@@ -952,17 +981,18 @@ Safe harbor: исследование в рамках testnet и без вред
 **Область аудита:** только `WorkToken.sol`. Интерфейс `IWorkToken.sol`, контракт вестинга и минтер-контракты в аудит не входили.
 
 **Итог:** Critical / High — **0**. Medium — 2, Low — 2, Informational — 2.
+**Исправлено в V6.8 (P14):** M-1, M-2, L-1, I-1. Не фиксим: L-2, I-2.
 
 ### Находки и статус
 
-| ID | Уровень | Суть | Статус в WorkRegistry |
+| ID | Уровень | Суть | Статус |
 |---|---|---|---|
-| **M-1** | Medium | `ERC20Capped` + `burn`: сожжённые токены можно переминтить, `MAX_SUPPLY` не является жёстким лимитом кумулятивной эмиссии | **Принято как известное ограничение токеномики.** `MAX_SUPPLY` (100 000 000 WORK) — лимит *текущего предложения в обращении*, а не кумулятивной эмиссии за всё время. Задокументировано в README. Жёсткий лимит эмиссии (`totalMinted`) — бэклог V7. |
-| **M-2** | Medium | Деплоер получает `DEFAULT_ADMIN_ROLE` + `MINTER_ROLE`; нет двухэтапной передачи прав, риск `renounceRole` | **Митигировано организационно:** `DEFAULT_ADMIN_ROLE` передаётся на мультисиг, `MINTER_ROLE` у деплоера отзывается после выдачи роли V6.6 (шаг A.4). В коде — `AccessControlDefaultAdminRules` + timelock в V7. |
-| **L-1** | Low | Роли привязаны к `msg.sender` в конструкторе (проблема при деплое через фабрику/CREATE2) | **Не применимо** к уже задеплоенному токену (деплой прямым EOA). В V7 — `address initialAdmin` параметром конструктора. |
-| **L-2** | Low | Нет `burnFrom` (кастомный `burn` вместо `ERC20Burnable`) | **Осознанно / не применимо.** В V6.6 `REP` сжигается внутри реестра (`rep -= r/2`), сжигание WORK через сторонние контракты не планируется. При появлении такого сценария — `ERC20Burnable` в V7. |
-| **I-1** | Info | Строковая ошибка вместо custom error (`"zero vesting"`) | Косметика. В V7 — custom errors в едином стиле OZ v5. |
-| **I-2** | Info | Нет `ERC20Permit` (EIP-2612) | UX-улучшение (один `permit` вместо `approve` + действие). Бэклог V7, полезно для фронта `index-v6.html`. |
+| **M-1** | Medium | `ERC20Capped` + `burn`: сожжённые токены можно переминтить, `MAX_SUPPLY` не является жёстким лимитом кумулятивной эмиссии | **FIXED (V6.8 / P14).** Добавлен `totalMinted` (running-sum, включает founder-аллокацию и не уменьшается при `burn`); `mint` ревертит `MintCapExceeded` при `totalMinted + amount > MAX_SUPPLY`. `ERC20Capped` оставлен defense-in-depth. Тест: burn → повторный минт → revert. |
+| **M-2** | Medium | Деплоер получает `DEFAULT_ADMIN_ROLE` + `MINTER_ROLE`; нет двухэтапной передачи прав, риск `renounceRole` | **FIXED (V6.8 / P14).** `AccessControl` → `AccessControlDefaultAdminRules(ADMIN_TRANSFER_DELAY, initialAdmin)`: двухэтапная передача + timelock 3 дня, `grantRole/revokeRole(DEFAULT_ADMIN_ROLE, …)` запрещены. `MINTER_ROLE` больше не выдаётся автоматически. |
+| **L-1** | Low | Роли привязаны к `msg.sender` в конструкторе (проблема при деплое через фабрику/CREATE2) | **FIXED (V6.8 / P14).** Конструктор `(address initialAdmin, address founderVesting)`; `DEFAULT_ADMIN_ROLE` — на `initialAdmin`, `MINTER_ROLE` — только явным `grantRole`. Деплой через фабрику безопасен. |
+| **L-2** | Low | Нет `burnFrom` (кастомный `burn` вместо `ERC20Burnable`) | **Осознанно / не применимо** (не фиксим). `REP` сжигается внутри реестра (`rep -= r/2`), сжигание WORK через сторонние контракты не планируется. |
+| **I-1** | Info | Строковая ошибка вместо custom error (`"zero vesting"`) | **FIXED (V6.8 / P14).** `require(..., "zero vesting")` → `if (...) revert ZeroAddress();`. |
+| **I-2** | Info | Нет `ERC20Permit` (EIP-2612) | **Не фиксим** (бэклог V7). UX-улучшение для фронта `index-v6.html`. |
 
 ### Что сделано хорошо (по отчёту аудитора)
 
@@ -973,6 +1003,6 @@ Safe harbor: исследование в рамках testnet и без вред
 
 ### Чек-лист перед деплоем (из отчёта)
 
-- [ ] Совместимость `IWorkToken.sol` с `WorkToken` (типы возвращаемых значений, `supportsInterface` из `AccessControl`).
+- [x] Совместимость `IWorkToken.sol` с `WorkToken` (V6.8: `AccessControlDefaultAdminRules`, `mint` тем же селектором).
 - [ ] `founderVesting` указывает на проверенный контракт вестинга, способный распоряжаться WORK (не заблокирует навсегда).
-- [ ] В скрипте деплоя: передача `DEFAULT_ADMIN_ROLE` на мультисиг + отзыв `MINTER_ROLE` у деплоера.
+- [ ] В скрипте деплоя: `initialAdmin` = мультисиг; `MINTER_ROLE` не выдан (V6.8), при необходимости — явный `grantRole`.

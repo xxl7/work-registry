@@ -44,7 +44,7 @@ contract WorkRegistryV6Test is Test {
     uint16  constant FEE_BPS = 200;
 
     function setUp() public {
-        token = new WorkToken(address(this));
+        token = new WorkToken(address(this), address(this));
         registry = new WorkRegistryV6(address(token), address(this));
 
         token.transfer(projectOwner, 1_000_000 ether);
@@ -642,6 +642,20 @@ contract WorkRegistryV6Test is Test {
         assertEq(pay, expectedPayout, "majority payout");
         // 2 * payout + deposit/2 < reward => подкуп выгоден при 1 WORK == 1 ETH
         assertLt(2 * pay + d / 2, reward, "bribe profitable above breakeven");
+    }
+
+    // ------------------------------------------------------------------
+    // #7 (дополнение): disputeBreakeven = 2 * jurorPayout + deposit / 2.
+    // При текущих параметрах == deposit = clamp(0.5% * reward, 0.01, 5) ETH.
+    // ------------------------------------------------------------------
+    function test_DisputeBreakeven() public {
+        assertEq(registry.disputeBreakeven(_project(1 ether)), 0.01 ether, "breakeven reward=1");
+        assertEq(registry.disputeBreakeven(_project(100 ether)), 0.5 ether, "breakeven reward=100");
+        assertEq(registry.disputeBreakeven(_project(1000 ether)), 5 ether, "breakeven reward=1000");
+
+        // Согласованность с disputeEconomics: bribeCost == deposit.
+        (uint256 d,, uint256 pay) = registry.disputeEconomics(_project(100 ether));
+        assertEq(2 * pay + d / 2, registry.disputeBreakeven(_project(100 ether)), "matches economics");
     }
 
     // ------------------------------------------------------------------
