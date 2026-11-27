@@ -19,8 +19,10 @@
 - **Кворум валидаторов (S-2):** `validateWork(approve=true)` требует
   `VALIDATOR_QUORUM = 2` независимых подписей (`validatorApprovals`,
   `approvalCount`); 1 подпись ⇒ работа остаётся `PENDING`; 2 ⇒
-  `APPROVED_PENDING`. Отклонение — 1 подпись. Отзыв — `removeValidatorApproval`;
-  автор не застревает (`cancelPendingWork` по таймауту).
+  `APPROVED_PENDING`. Отклонение — 1 подпись. Валидатор может отозвать СВОЮ
+  подпись `revokeValidatorApproval` (self-revoke, V6.10.1) — это закрывает
+  зависание `PENDING` при 1 из 2; `PENDING_WORK_TIMEOUT`/`cancelPendingWork`
+  остаются fallback для автора.
 - **Апелляции (S-3):** `JUROR_STAKE = 0.5 ETH`, `JUROR_REWARD_BPS = 1000`.
   `resolveDispute` ⇒ `RESOLVED_PENDING_APPEAL`; `appeal` (проигравшая сторона,
   взнос `baseDeposit * 2^(round+1)`, жюри **3 → 5 → 7**, новый
@@ -351,8 +353,10 @@ R5-3 (F-13, глобальный `lastSeedBlock`): `leaveJuror` блокируе
   (approve) требует кворум `VALIDATOR_QUORUM = 2` независимых подписей
   (`validatorApprovals`); при 1 подписи работа остаётся `PENDING`.
   Отклонение (`approve = false`) — 1 подпись (быстрее). Валидатор может
-  отозвать подпись `removeValidatorApproval`, автор — отменить по таймауту
-  `cancelPendingWork`. V6.10, см. S-6;
+  self-revoke своей подписи `revokeValidatorApproval` (пока работа `PENDING`);
+  если подписей не осталось, `w.validatorOf` сбрасывается, поэтому rep за
+  одобрение не уйдёт «пустому» валидатору. Автор — отменить по таймауту
+  `cancelPendingWork`. V6.10.1, см. S-6;
 - F-15/A-4: `reward` ограничен снизу `MIN_REWARD = 1 ether` (иначе
   `RewardTooLow`); `depositAmount` может быть 0, число проектов
   неограниченно. Фиксированный порог 1 ether — анти-спам для testnet; для
@@ -752,8 +756,8 @@ Fuzz: `testFuzz_ResolveDisputeNeverRevertsOnEscrowShortfall` — 4 режима
 - Forge lint выдаёт предупреждения (в т.ч. `state mutability can be
   restricted to pure`), они не блокируют сборку; exit code 1 у `forge build`
   связан с линтером, а не с ошибками компиляции.
-- Размер runtime `WorkRegistryV6` (V6.10): **21 314 B**, запас
-  EIP-170 — **3 262 B** (`forge build --sizes`, `optimizer_runs = 200`,
+- Размер runtime `WorkRegistryV6` (V6.10.1): **21 350 B**, запас
+  EIP-170 — **3 226 B** (`forge build --sizes`, `optimizer_runs = 200`,
   `via_ir = true`). `WorkToken` — 5 649 B (запас 18 927 B). Жёсткий минимум
   2 048 B и мягкий порог 2 500 B соблюдены.
 - F-11: `via_ir=true` обязателен для деплоя. Legacy (`via_ir=false`) даёт
@@ -837,10 +841,17 @@ Safe harbor: исследование в рамках testnet и без вред
 
 ## 10. Changelog
 
+- **2026-11-27 — V6.10.1: self-revoke подписи валидатора (S-2).**
+  `revokeValidatorApproval` (бывший `removeValidatorApproval`) позволяет
+  валидатору снять СВОЮ подпись, пока работа `PENDING` (кворум не набран);
+  при `approvalCount == 0` сбрасывается `w.validatorOf`, чтобы rep за
+  одобрение не ушла «пустому» валидатору. Событие `ValidatorApprovalRevoked`.
+  Тесты: `test_ValidatorCanRevokeOwnApproval`, `test_RevokeAfterQuorumReverts`,
+  `test_RevokeNonApproverReverts`. `PENDING_WORK_TIMEOUT` остаётся fallback.
 - **2026-11-27 — V6.10 (P16): кворум валидаторов, protocolCut 20/20, _pushExact.**
   S-2: `validateWork(approve)` требует `VALIDATOR_QUORUM = 2` подписей
   (`validatorApprovals`, `approvalCount`, событие `ValidatorApproved`),
-  `removeValidatorApproval`; REJECTED — 1 подпись. S-3: `protocolCut` (40%)
+  `revokeValidatorApproval`; REJECTED — 1 подпись. S-3: `protocolCut` (40%)
   больше не сжигается — 20% победителю + 20% казне (`owner`),
   `disputeBreakeven` пересчитан (80% депозита × инстанции): 0.024/0.12/1.2/12.
   S-9: `withdrawToken` использует `_pushExact` (fee-on-transfer ⇒

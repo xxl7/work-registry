@@ -173,6 +173,10 @@ contract WorkRegistryV6Test is Test {
         (,,,, s,,,) = registry.works(wid);
     }
 
+    function _validatorOf(uint256 wid) internal view returns (address v) {
+        (,,,,,, v,) = registry.works(wid);
+    }
+
     function _escrow(uint256 wid) internal view returns (uint256 e) {
         (,,,,,,, e) = registry.works(wid);
     }
@@ -1018,25 +1022,75 @@ contract WorkRegistryV6Test is Test {
         assertEq(registry.approvalCount(wid), 2, "two approvals");
     }
 
-    function test_RemoveValidatorApproval() public {
+    // ------------------------------------------------------------------
+    // S-2: self-revoke закрывает зависание PENDING при 1 подписи из 2
+    // ------------------------------------------------------------------
+    function test_ValidatorCanRevokeOwnApproval() public {
+        uint256 pid = _project();
+        uint256 wid = _work(pid);
+
+        // A подписал -> 1 подпись, PENDING.
+        vm.prank(validator);
+        registry.validateWork(wid, 0, 0, true);
+        assertEq(registry.approvalCount(wid), 1, "one approval");
+        assertEq(uint256(_status(wid)), uint256(WorkRegistryV6.WorkStatusV6.PENDING), "PENDING");
+        assertEq(_validatorOf(wid), validator, "validatorOf = A");
+
+        // A отзывает -> 0 подписей, validatorOf сброшен.
+        vm.prank(validator);
+        registry.revokeValidatorApproval(wid);
+        assertEq(registry.approvalCount(wid), 0, "approval count 0");
+        assertFalse(registry.validatorApprovals(wid, validator), "flag cleared");
+        assertEq(_validatorOf(wid), address(0), "validatorOf reset");
+        assertEq(uint256(_status(wid)), uint256(WorkRegistryV6.WorkStatusV6.PENDING), "still PENDING");
+
+        // B подписывает -> 1 подпись, validatorOf = B.
+        vm.prank(validator2);
+        registry.validateWork(wid, 0, 0, true);
+        assertEq(registry.approvalCount(wid), 1, "one approval again");
+        assertEq(_validatorOf(wid), validator2, "validatorOf = B");
+
+        // A подписывает снова -> кворум -> APPROVED_PENDING.
+        vm.prank(validator);
+        registry.validateWork(wid, 0, 0, true);
+        assertEq(registry.approvalCount(wid), 2, "quorum");
+        assertEq(
+            uint256(_status(wid)),
+            uint256(WorkRegistryV6.WorkStatusV6.APPROVED_PENDING),
+            "APPROVED_PENDING"
+        );
+        assertEq(_validatorOf(wid), validator2, "rep goes to active approver");
+
+        // Реп за одобрение уходит B, а не отозвавшему A.
+        vm.warp(registry.workDisputeWindowEnd(wid) + 1);
+        registry.finalizeWork(wid);
+        assertEq(registry.rep(validator2), 101, "B got approval rep");
+        assertEq(registry.rep(validator), 100, "revoked A got no rep");
+    }
+
+    function test_RevokeAfterQuorumReverts() public {
+        uint256 pid = _project();
+        uint256 wid = _work(pid);
+
+        _approve(wid); // 2 подписи -> APPROVED_PENDING
+        assertEq(
+            uint256(_status(wid)),
+            uint256(WorkRegistryV6.WorkStatusV6.APPROVED_PENDING),
+            "APPROVED_PENDING"
+        );
+
+        vm.prank(validator);
+        vm.expectRevert(WorkRegistryV6.InvalidStatus.selector);
+        registry.revokeValidatorApproval(wid);
+    }
+
+    function test_RevokeNonApproverReverts() public {
         uint256 pid = _project();
         uint256 wid = _work(pid);
 
         vm.prank(validator);
-        registry.validateWork(wid, 0, 0, true);
-        assertEq(registry.approvalCount(wid), 1, "one approval");
-
-        vm.prank(validator);
-        registry.removeValidatorApproval(wid);
-        assertEq(registry.approvalCount(wid), 0, "approval removed");
-        assertFalse(registry.validatorApprovals(wid, validator), "flag cleared");
-        assertEq(uint256(_status(wid)), uint256(WorkRegistryV6.WorkStatusV6.PENDING), "still PENDING");
-
-        // Автор не застревает: может отменить по таймауту.
-        vm.warp(block.timestamp + registry.PENDING_WORK_TIMEOUT() + 1);
-        vm.prank(author);
-        registry.cancelPendingWork(wid);
-        assertEq(uint256(_status(wid)), uint256(WorkRegistryV6.WorkStatusV6.CANCELLED), "cancelled");
+        vm.expectRevert(WorkRegistryV6.NothingToRetry.selector);
+        registry.revokeValidatorApproval(wid);
     }
 
     // ------------------------------------------------------------------

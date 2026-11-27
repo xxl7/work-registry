@@ -211,7 +211,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     event ValidatorAdded(uint256 indexed projectId, address indexed validator);
     event ValidatorRemoved(uint256 indexed projectId, address indexed validator);
     event ValidatorApproved(uint256 indexed workId, address indexed validator);
-    event ValidatorApprovalRemoved(uint256 indexed workId, address indexed validator);
+    event ValidatorApprovalRevoked(uint256 indexed workId, address indexed validator);
     event RepGranted(address indexed user, uint256 amount);
     event RepGrantQueued(address indexed user, uint256 amount, uint256 eta);
     event RepGrantCancelled(address indexed user);
@@ -282,7 +282,6 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     error InsufficientRewardEscrow();
     error PendingRewardOutstanding();
     error OpenDisputeOutstanding();
-    error NoApproval();
     error NoAppeal();
     error AppealWindowClosed();
     error AppealWindowOpen();
@@ -500,18 +499,22 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         emit WorkApprovedPending(workId, msg.sender, workDisputeWindowEnd[workId], reward);
     }
 
-    /// @dev S-2: валидатор может отозвать своё одобрение, пока работа PENDING
-    ///      (чтобы не «застрять» при недоборе кворума). Автор дополнительно
+    /// @dev S-2: валидатор отзывает СВОЮ подпись, пока кворум не набран
+    ///      (закрывает зависание PENDING при 1 из 2). Автор дополнительно
     ///      защищён cancelPendingWork по таймауту.
-    function removeValidatorApproval(uint256 workId) external {
-        if (!validatorApprovals[workId][msg.sender]) revert NoApproval();
+    function revokeValidatorApproval(uint256 workId) external nonReentrant {
         Work storage w = works[workId];
         if (w.status != WorkStatusV6.PENDING) revert InvalidStatus();
+        if (!validatorApprovals[workId][msg.sender]) revert NothingToRetry();
 
         validatorApprovals[workId][msg.sender] = false;
         approvalCount[workId] -= 1;
-        if (w.validatorOf == msg.sender) w.validatorOf = address(0);
-        emit ValidatorApprovalRemoved(workId, msg.sender);
+        // Сбрасываем назначение только если подписей не осталось, иначе rep
+        // могла бы уйти «пустому» validatorOf.
+        if (w.validatorOf == msg.sender && approvalCount[workId] == 0) {
+            w.validatorOf = address(0);
+        }
+        emit ValidatorApprovalRevoked(workId, msg.sender);
     }
 
     function finalizeWork(uint256 workId) external nonReentrant {
