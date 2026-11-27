@@ -17,6 +17,8 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
     uint256 public constant VALIDATOR_REP    = 100;
+    /// @dev S-2: кворум одобрения работы независимыми валидаторами.
+    uint256 public constant VALIDATOR_QUORUM = 2;
     uint256 public constant MIN_JURY_REP     = 50;
     /// @dev Базовый размер жюри (инстанция 0). Инстанция r => 3 + 2r.
     uint256 public constant JURY_SIZE        = 3;
@@ -99,6 +101,10 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
 
     mapping(address => uint256) public rep;
     mapping(uint256 => mapping(address => bool)) public isValidator;
+    /// @dev S-2: одобрения работы (approve) для кворума VALIDATOR_QUORUM.
+    mapping(uint256 => mapping(address => bool)) public validatorApprovals;
+    /// @dev S-2: running-sum числа активных одобрений работы.
+    mapping(uint256 => uint256) public approvalCount;
     mapping(uint256 => bool) public repGranted;
     mapping(uint256 => uint8) public repGrantCount;
 
@@ -204,6 +210,8 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     event ProjectActiveSet(uint256 indexed projectId, bool active);
     event ValidatorAdded(uint256 indexed projectId, address indexed validator);
     event ValidatorRemoved(uint256 indexed projectId, address indexed validator);
+    event ValidatorApproved(uint256 indexed workId, address indexed validator);
+    event ValidatorApprovalRemoved(uint256 indexed workId, address indexed validator);
     event RepGranted(address indexed user, uint256 amount);
     event RepGrantQueued(address indexed user, uint256 amount, uint256 eta);
     event RepGrantCancelled(address indexed user);
@@ -274,6 +282,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     error InsufficientRewardEscrow();
     error PendingRewardOutstanding();
     error OpenDisputeOutstanding();
+    error NoApproval();
     error NoAppeal();
     error AppealWindowClosed();
     error AppealWindowOpen();
@@ -453,9 +462,9 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         // rep могла быть срезана после addValidator — проверяем актуальную.
         if (rep[msg.sender] < VALIDATOR_REP) revert RepTooLow();
 
-        w.validatorOf = msg.sender;
-
         if (!approve) {
+            // Отклонение: достаточно одной подписи (быстрее).
+            w.validatorOf = msg.sender;
             uint256 dep = w.deposit;
             w.deposit = 0;
             w.status = WorkStatusV6.REJECTED;
@@ -466,6 +475,16 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
             emit WorkRejected(workId, msg.sender);
             return;
         }
+
+        // S-2: одобрение требует VALIDATOR_QUORUM независимых подписей.
+        if (validatorApprovals[workId][msg.sender]) revert AlreadyVoted();
+        validatorApprovals[workId][msg.sender] = true;
+        approvalCount[workId] += 1;
+        if (w.validatorOf == address(0)) w.validatorOf = msg.sender;
+        emit ValidatorApproved(workId, msg.sender);
+
+        // Кворум не набран: работа остаётся PENDING (ждём вторую подпись).
+        if (approvalCount[workId] < VALIDATOR_QUORUM) return;
 
         uint256 reward = p.reward;
         if (p.rewardEscrow < reward) revert InsufficientRewardEscrow();
@@ -479,6 +498,20 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         _credit(w.author, depositToRefund);
 
         emit WorkApprovedPending(workId, msg.sender, workDisputeWindowEnd[workId], reward);
+    }
+
+    /// @dev S-2: валидатор может отозвать своё одобрение, пока работа PENDING
+    ///      (чтобы не «застрять» при недоборе кворума). Автор дополнительно
+    ///      защищён cancelPendingWork по таймауту.
+    function removeValidatorApproval(uint256 workId) external {
+        if (!validatorApprovals[workId][msg.sender]) revert NoApproval();
+        Work storage w = works[workId];
+        if (w.status != WorkStatusV6.PENDING) revert InvalidStatus();
+
+        validatorApprovals[workId][msg.sender] = false;
+        approvalCount[workId] -= 1;
+        if (w.validatorOf == msg.sender) w.validatorOf = address(0);
+        emit ValidatorApprovalRemoved(workId, msg.sender);
     }
 
     function finalizeWork(uint256 workId) external nonReentrant {
@@ -741,10 +774,11 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
             uint256 unallocated = jurorPool - paid;
 
             if (totalVotes < 2) {
-                // Жюри не явилось: инициатору — unallocated, winner-share и
-                // протокольный cut сжигаются (симметрично F-9/F-12/F-16).
-                burnedEth += winnerHalf + house;
+                // Жюри не явилось: инициатору — unallocated, winner-share
+                // сжигается (F-1), protocolCut целиком уходит казне.
+                burnedEth += winnerHalf;
                 _credit(d.initiator, unallocated);
+                _credit(owner(), house);
                 w.status = d.priorStatus;
                 uint256 newEnd = block.timestamp + DISPUTE_WINDOW;
                 workDisputeWindowEnd[d.workId] = newEnd;
@@ -754,9 +788,10 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
             }
 
             // Ничья: одобрение/отклонение остаётся в силе; инициатору —
-            // winner-share, unallocated и cut сжигаются (F-2/F-16).
-            burnedEth += unallocated + house;
+            // winner-share, unallocated сжигается (F-2), protocolCut — казне.
+            burnedEth += unallocated;
             _credit(d.initiator, winnerHalf);
+            _credit(owner(), house);
             if (d.priorStatus == WorkStatusV6.APPROVED_PENDING) {
                 _grantApprovalRep(d.workId, true);
                 _releaseEscrow(d.workId);
@@ -948,10 +983,12 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
                 }
                 unchecked { ++i; }
             }
-            // Победителю: winner-share + нераспределённый jurorPool + слэш
-            // неявившихся. Протокольный cut выводится из оборота.
-            d.winnerAccrued += winnerHalf + (jurorPool - paid) + winnerSlashes;
-            burnedEth += d.deposit - winnerHalf - jurorPool;
+            // Вариант D: protocolCut (40%) = 20% победителю + 20% казне;
+            // без сжигания. Победителю также — winner-share + нераспределённый
+            // jurorPool + слэш неявившихся.
+            uint256 procCut = d.deposit - winnerHalf - jurorPool;
+            d.winnerAccrued += winnerHalf + procCut / 2 + (jurorPool - paid) + winnerSlashes;
+            _credit(owner(), procCut - procCut / 2);
         } else {
             uint256 per = jurorPool / jurySize;
             for (uint256 i; i < jurySize;) {
@@ -1057,6 +1094,16 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         uint256 before = workToken.balanceOf(address(this));
         workToken.safeTransferFrom(from, address(this), amount);
         received = workToken.balanceOf(address(this)) - before;
+        if (received < amount) revert TokenTransferShortfall(received, amount);
+    }
+
+    /// @dev S-9: выплата по фактическому приросту баланса получателя. При
+    ///      fee-on-transfer `received < amount` => реверт (пользователь не
+    ///      теряет обязательство молча).
+    function _pushExact(address to, uint256 amount) internal {
+        uint256 before = workToken.balanceOf(to);
+        workToken.safeTransfer(to, amount);
+        uint256 received = workToken.balanceOf(to) - before;
         if (received < amount) revert TokenTransferShortfall(received, amount);
     }
 
@@ -1167,7 +1214,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
 
         pendingTokenWithdrawals[msg.sender] = 0;
         totalTokenObligations -= amount;
-        workToken.safeTransfer(msg.sender, amount);
+        _pushExact(msg.sender, amount);
 
         emit TokenWithdrawn(msg.sender, amount);
     }
@@ -1200,17 +1247,20 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         jurorPayout = jurorPool / 2;
     }
 
-    /// @notice S-3: нижняя оценка суммарной цены подкупа с учётом апелляций.
-    ///      Одна инстанция: `2 * jurorPayout + deposit / 2` (подкуп большинства
-    ///      + отказ инициатора от своей доли). Апелляций может быть
+    /// @notice S-3: нижняя оценка суммарной цены подкупа с учётом апелляций и
+    ///      расклада protocolCut 20/20. Одна инстанция: `jurorPool` (подкуп
+    ///      большинства) + эффективная доля победителя
+    ///      (`WINNER_SHARE_BPS` + половина `protocolCut`). Апелляций может быть
     ///      `MAX_APPEALS`, поэтому итог умножается на `MAX_APPEALS + 1`
     ///      (0 -> 1x, 1 -> 2x, 2 -> 3x). Не константа; при допущении
-    ///      `1 WORK == 1 ETH`.
+    ///      `1 WORK == 1 ETH`. Кворум валидаторов (S-2) на цену подкупа жюри
+    ///      не влияет.
     function disputeBreakeven(uint256 projectId) public view returns (uint256 bribeCost) {
         uint256 base = _depositAt(projects[projectId].reward);
-        // perInstance = 2 * jurorPayout + deposit/2 = base*(2*BPS+10000)/20000;
-        // итог умножен на число инстанций (MAX_APPEALS + 1).
-        bribeCost = (base * (2 * JUROR_REWARD_BPS + 10_000) * (MAX_APPEALS + 1)) / 20_000;
+        // protocolCut (40%) делится 20% победителю + 20% казне, поэтому
+        // эффективная доля победителя = WINNER_SHARE_BPS + protocolCut/2.
+        uint256 effWinnerBps = WINNER_SHARE_BPS + (10_000 - WINNER_SHARE_BPS - JUROR_REWARD_BPS) / 2;
+        bribeCost = (base * (JUROR_REWARD_BPS + effWinnerBps) * (MAX_APPEALS + 1)) / 10_000;
     }
 
     function _depositAt(uint256 reward) internal pure returns (uint256) {

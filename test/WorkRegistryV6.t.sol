@@ -27,6 +27,30 @@ contract FeeOnTransferToken is ERC20 {
     }
 }
 
+/// @dev ERC20 с fee только на ВЫХОДЕ из реестра (from == registry): провяет
+///      S-9 `_pushExact` в withdrawToken, не мешая registerProject/_pullExact.
+contract FeeOnTransferOutToken is ERC20 {
+    address public registry;
+
+    constructor() ERC20("FeeOut", "FOT") {
+        _mint(msg.sender, 1_000_000 ether);
+    }
+
+    function setRegistry(address r) external {
+        registry = r;
+    }
+
+    function _update(address from, address to, uint256 value) internal override {
+        if (from == registry && from != address(0) && to != address(0)) {
+            uint256 fee = value / 100;
+            if (fee > 0) super._update(from, address(0xdead), fee);
+            super._update(from, to, value - fee);
+        } else {
+            super._update(from, to, value);
+        }
+    }
+}
+
 contract WorkRegistryV6Test is Test {
     WorkToken token;
     WorkRegistryV6 registry;
@@ -34,6 +58,7 @@ contract WorkRegistryV6Test is Test {
     address projectOwner = address(0xA11CE);
     address author      = address(0xB0B);
     address validator   = address(0xCA401);
+    address validator2  = address(0xCA402);
     address j1          = address(0x1111);
     address j2          = address(0x2222);
     address j3          = address(0x3333);
@@ -52,12 +77,14 @@ contract WorkRegistryV6Test is Test {
         token.approve(address(registry), type(uint256).max);
 
         registry.queueRepGrant(validator, 100);
+        registry.queueRepGrant(validator2, 100);
         registry.queueRepGrant(j1, 50);
         registry.queueRepGrant(j2, 50);
         registry.queueRepGrant(j3, 50);
         registry.queueRepGrant(j4, 50);
         vm.warp(block.timestamp + registry.REP_GRANT_DELAY() + 1);
         registry.executeRepGrant(validator);
+        registry.executeRepGrant(validator2);
         registry.executeRepGrant(j1);
         registry.executeRepGrant(j2);
         registry.executeRepGrant(j3);
@@ -84,6 +111,16 @@ contract WorkRegistryV6Test is Test {
         pid = registry.registerProject(reward, DEPOSIT, FEE_BPS);
         vm.prank(projectOwner);
         registry.addValidator(pid, validator);
+        vm.prank(projectOwner);
+        registry.addValidator(pid, validator2);
+    }
+
+    /// @dev S-2: одобрение требует кворум 2 из N.
+    function _approve(uint256 workId) internal {
+        vm.prank(validator);
+        registry.validateWork(workId, 0, 0, true);
+        vm.prank(validator2);
+        registry.validateWork(workId, 0, 0, true);
     }
 
     function _project() internal returns (uint256 pid) {
@@ -171,8 +208,7 @@ contract WorkRegistryV6Test is Test {
         uint256 pid = _project();
         uint256 wid = _work(pid);
 
-        vm.prank(validator);
-        registry.validateWork(wid, 0, 0, true);
+        _approve(wid);
 
         assertEq(registry.pendingWithdrawals(author), DEPOSIT, "deposit credited");
         assertEq(token.balanceOf(address(registry)), REWARD, "escrow funded at registration");
@@ -220,8 +256,8 @@ contract WorkRegistryV6Test is Test {
         uint256 unallocated = jurorPoolF - 3 * (jurorPoolF / 3);
         assertEq(
             registry.pendingWithdrawals(author),
-            depositBefore + dep / 2 + unallocated,
-            "deposit + winner half"
+            depositBefore + dep / 2 + dep / 5 + unallocated,
+            "deposit + winner half + 20% cut"
         );
         assertEq(registry.rep(author), 30, "author rep granted");
         assertEq(registry.rep(validator), 50, "wrong rejection slashed, no +1");
@@ -277,8 +313,7 @@ contract WorkRegistryV6Test is Test {
         uint256 pid = _project();
 
         uint256 first = _work(pid);
-        vm.prank(validator);
-        registry.validateWork(first, 0, 0, true);
+        _approve(first);
         assertEq(_projectEscrow(pid), 0, "escrow spent by first work");
 
         uint256 wid = _work(pid);
@@ -329,8 +364,7 @@ contract WorkRegistryV6Test is Test {
         uint256 pid = _project();
         uint256 wid = _work(pid);
 
-        vm.prank(validator);
-        registry.validateWork(wid, 0, 0, true);
+        _approve(wid);
         assertEq(_escrow(wid), REWARD, "escrow reserved at approve");
         assertEq(_projectEscrow(pid), 0, "project escrow spent");
 
@@ -358,8 +392,7 @@ contract WorkRegistryV6Test is Test {
         uint256 pid = _project();
         uint256 wid = _work(pid);
 
-        vm.prank(validator);
-        registry.validateWork(wid, 0, 0, true);
+        _approve(wid);
 
         uint256 did = _open(wid, pid, projectOwner);
         _assign(did);
@@ -381,8 +414,7 @@ contract WorkRegistryV6Test is Test {
         uint256 pid = _project();
         uint256 wid = _work(pid);
 
-        vm.prank(validator);
-        registry.validateWork(wid, 0, 0, true);
+        _approve(wid);
 
         uint256 did = _open(wid, pid, projectOwner);
         _assign(did);
@@ -418,8 +450,7 @@ contract WorkRegistryV6Test is Test {
         uint256 pid = _project();
 
         uint256 first = _work(pid);
-        vm.prank(validator);
-        registry.validateWork(first, 0, 0, true);
+        _approve(first);
         assertEq(_projectEscrow(pid), 0, "escrow spent");
 
         uint256 wid = _work(pid);
@@ -474,8 +505,7 @@ contract WorkRegistryV6Test is Test {
 
         // W0 забирает эскроу, поэтому выплата по W1 уходит в deferred.
         uint256 w0 = _work(pid);
-        vm.prank(validator);
-        registry.validateWork(w0, 0, 0, true);
+        _approve(w0);
         assertEq(_projectEscrow(pid), 0, "escrow drained");
 
         uint256 w1 = _work(pid);
@@ -493,8 +523,7 @@ contract WorkRegistryV6Test is Test {
         // W2 одобряется: его награда изолируется в w.escrow.
         _topUp(pid, REWARD);
         uint256 w2 = _work(pid);
-        vm.prank(validator);
-        registry.validateWork(w2, 0, 0, true);
+        _approve(w2);
         assertEq(_escrow(w2), REWARD, "W2 escrow reserved");
         assertEq(_projectEscrow(pid), 0, "project escrow drained by W2");
 
@@ -597,8 +626,7 @@ contract WorkRegistryV6Test is Test {
         uint256 pid = _project();
         uint256 wid = _work(pid);
 
-        vm.prank(validator);
-        registry.validateWork(wid, 0, 0, true);
+        _approve(wid);
 
         uint256 dep = registry.disputeDeposit(pid);
         uint256 did = _open(wid, pid, projectOwner);
@@ -660,14 +688,14 @@ contract WorkRegistryV6Test is Test {
     // Апелляции повышают порог: 0 инстанций 1x, 1 апелляция 2x, 2 — 3x.
     // ------------------------------------------------------------------
     function test_DisputeBreakeven() public {
-        assertEq(registry.disputeBreakeven(_project(1 ether)), 0.018 ether, "breakeven reward=1");
-        assertEq(registry.disputeBreakeven(_project(10 ether)), 0.09 ether, "breakeven reward=10");
-        assertEq(registry.disputeBreakeven(_project(100 ether)), 0.9 ether, "breakeven reward=100");
-        assertEq(registry.disputeBreakeven(_project(1000 ether)), 9 ether, "breakeven reward=1000");
+        assertEq(registry.disputeBreakeven(_project(1 ether)), 0.024 ether, "breakeven reward=1");
+        assertEq(registry.disputeBreakeven(_project(10 ether)), 0.12 ether, "breakeven reward=10");
+        assertEq(registry.disputeBreakeven(_project(100 ether)), 1.2 ether, "breakeven reward=100");
+        assertEq(registry.disputeBreakeven(_project(1000 ether)), 12 ether, "breakeven reward=1000");
 
-        // Согласованность: bribeCost = perInstance * (MAX_APPEALS + 1).
-        (uint256 d,, uint256 pay) = registry.disputeEconomics(_project(100 ether));
-        uint256 perInstance = 2 * pay + d / 2;
+        // Согласованность: perInstance = jurorPool(10%) + effWinner(70%) = 80%.
+        (uint256 d,, ) = registry.disputeEconomics(_project(100 ether));
+        uint256 perInstance = (d * 8_000) / 10_000;
         assertEq(
             perInstance * (registry.MAX_APPEALS() + 1),
             registry.disputeBreakeven(_project(100 ether)),
@@ -701,8 +729,7 @@ contract WorkRegistryV6Test is Test {
         registry.validateWork(wid, 0, 0, false); // REJECTED, validatorOf = validator
 
         uint256 base = registry.disputeDeposit(pid);
-        (, , uint256 pay) = registry.disputeEconomics(pid);
-        uint256 singleRound = 2 * pay + base / 2;
+        uint256 singleRound = (base * 8_000) / 10_000;
         assertEq(
             registry.disputeBreakeven(pid),
             singleRound * (registry.MAX_APPEALS() + 1),
@@ -798,8 +825,7 @@ contract WorkRegistryV6Test is Test {
         uint256 pid = _project();
         uint256 wid = _work(pid);
 
-        vm.prank(validator);
-        registry.validateWork(wid, 0, 0, true);
+        _approve(wid);
         vm.warp(registry.workDisputeWindowEnd(wid) + 1);
         registry.finalizeWork(wid);
         assertEq(registry.rep(author), 30, "rep from work");
@@ -831,8 +857,7 @@ contract WorkRegistryV6Test is Test {
         uint256 pid = _project();
         uint256 wid = _work(pid);
 
-        vm.prank(validator);
-        registry.validateWork(wid, 0, 0, true);
+        _approve(wid);
         assertEq(registry.rep(author), 0, "rep deferred");
         assertFalse(registry.repGranted(wid), "not granted on approve");
 
@@ -865,8 +890,7 @@ contract WorkRegistryV6Test is Test {
         uint256 pid = _project();
         uint256 wid = _work(pid);
 
-        vm.prank(validator);
-        registry.validateWork(wid, 0, 0, true);
+        _approve(wid);
 
         assertEq(registry.rep(author), 0, "no rep on approve");
         assertEq(registry.rep(validator), 100, "no rep on approve");
@@ -928,8 +952,7 @@ contract WorkRegistryV6Test is Test {
         uint256 wid = _work(pid);
         assertEq(_projectEscrow(pid), REWARD, "escrow reserved at registration");
 
-        vm.prank(validator);
-        registry.validateWork(wid, 0, 0, true);
+        _approve(wid);
 
         assertEq(_projectEscrow(pid), 0, "project escrow spent");
         assertEq(_escrow(wid), REWARD, "reward reserved for work");
@@ -950,18 +973,120 @@ contract WorkRegistryV6Test is Test {
         uint256 pid = _project();
 
         uint256 first = _work(pid);
-        vm.prank(validator);
-        registry.validateWork(first, 0, 0, true);
+        _approve(first);
         assertEq(_projectEscrow(pid), 0, "escrow spent");
 
         uint256 second = _work(pid);
         vm.prank(validator);
+        registry.validateWork(second, 0, 0, true);
+        vm.prank(validator2);
         vm.expectRevert(WorkRegistryV6.InsufficientRewardEscrow.selector);
         registry.validateWork(second, 0, 0, true);
 
         vm.prank(validator);
         registry.validateWork(second, 0, 0, false);
         assertEq(uint256(_status(second)), uint256(WorkRegistryV6.WorkStatusV6.REJECTED));
+    }
+
+    // ------------------------------------------------------------------
+    // S-2: кворум одобрения 2 из N
+    // ------------------------------------------------------------------
+    function test_ValidatorQuorum() public {
+        uint256 pid = _project();
+        uint256 wid = _work(pid);
+
+        // 1 подпись -> работа остаётся PENDING.
+        vm.prank(validator);
+        registry.validateWork(wid, 0, 0, true);
+        assertEq(uint256(_status(wid)), uint256(WorkRegistryV6.WorkStatusV6.PENDING), "1 sig stays PENDING");
+        assertEq(registry.approvalCount(wid), 1, "one approval");
+        assertTrue(registry.validatorApprovals(wid, validator), "approval recorded");
+
+        // Повторная подпись того же валидатора запрещена.
+        vm.prank(validator);
+        vm.expectRevert(WorkRegistryV6.AlreadyVoted.selector);
+        registry.validateWork(wid, 0, 0, true);
+
+        // 2-я подпись от другого валидатора -> APPROVED_PENDING.
+        vm.prank(validator2);
+        registry.validateWork(wid, 0, 0, true);
+        assertEq(
+            uint256(_status(wid)),
+            uint256(WorkRegistryV6.WorkStatusV6.APPROVED_PENDING),
+            "2 sigs approve"
+        );
+        assertEq(registry.approvalCount(wid), 2, "two approvals");
+    }
+
+    function test_RemoveValidatorApproval() public {
+        uint256 pid = _project();
+        uint256 wid = _work(pid);
+
+        vm.prank(validator);
+        registry.validateWork(wid, 0, 0, true);
+        assertEq(registry.approvalCount(wid), 1, "one approval");
+
+        vm.prank(validator);
+        registry.removeValidatorApproval(wid);
+        assertEq(registry.approvalCount(wid), 0, "approval removed");
+        assertFalse(registry.validatorApprovals(wid, validator), "flag cleared");
+        assertEq(uint256(_status(wid)), uint256(WorkRegistryV6.WorkStatusV6.PENDING), "still PENDING");
+
+        // Автор не застревает: может отменить по таймауту.
+        vm.warp(block.timestamp + registry.PENDING_WORK_TIMEOUT() + 1);
+        vm.prank(author);
+        registry.cancelPendingWork(wid);
+        assertEq(uint256(_status(wid)), uint256(WorkRegistryV6.WorkStatusV6.CANCELLED), "cancelled");
+    }
+
+    // ------------------------------------------------------------------
+    // S-9: withdrawToken использует _pushExact (fee-on-transfer -> revert)
+    // ------------------------------------------------------------------
+    function test_WithdrawTokenRejectsFeeOnTransfer() public {
+        FeeOnTransferOutToken ft = new FeeOnTransferOutToken();
+        WorkRegistryV6 reg = new WorkRegistryV6(address(ft), address(this));
+        ft.setRegistry(address(reg));
+
+        address ownerP = address(0xAA001);
+        address auth = address(0xBB001);
+
+        ft.transfer(ownerP, 1000 ether);
+        vm.prank(ownerP);
+        ft.approve(address(reg), type(uint256).max);
+
+        reg.queueRepGrant(validator, 100);
+        reg.queueRepGrant(validator2, 100);
+        vm.warp(block.timestamp + reg.REP_GRANT_DELAY() + 1);
+        reg.executeRepGrant(validator);
+        reg.executeRepGrant(validator2);
+
+        vm.prank(ownerP);
+        uint256 pid = reg.registerProject(100 ether, 0.001 ether, 200);
+        vm.prank(ownerP);
+        reg.addValidator(pid, validator);
+        vm.prank(ownerP);
+        reg.addValidator(pid, validator2);
+
+        vm.deal(auth, 1 ether);
+        vm.prank(auth);
+        uint256 wid = reg.submitWork{value: 0.001 ether}(pid, "ipfs://x", 0);
+        vm.prank(validator);
+        reg.validateWork(wid, 0, 0, true);
+        vm.prank(validator2);
+        reg.validateWork(wid, 0, 0, true);
+        vm.warp(reg.workDisputeWindowEnd(wid) + 1);
+        reg.finalizeWork(wid);
+
+        uint256 pend = reg.pendingTokenWithdrawals(auth);
+        assertGt(pend, 0, "author credited");
+
+        // _pushExact ловит недополучение и ревертит весь withdrawToken.
+        vm.prank(auth);
+        vm.expectRevert(
+            abi.encodeWithSelector(WorkRegistryV6.TokenTransferShortfall.selector, pend - pend / 100, pend)
+        );
+        reg.withdrawToken();
+        assertEq(reg.pendingTokenWithdrawals(auth), pend, "obligation intact after revert");
     }
 
     function test_TopUpRewardEscrowOnlyProjectOwner() public {
@@ -1039,8 +1164,7 @@ contract WorkRegistryV6Test is Test {
         uint256 pid = _project();
 
         uint256 first = _work(pid);
-        vm.prank(validator);
-        registry.validateWork(first, 0, 0, true);
+        _approve(first);
         assertEq(_projectEscrow(pid), 0, "escrow spent by first work");
 
         uint256 second = _work(pid);
@@ -1117,8 +1241,7 @@ contract WorkRegistryV6Test is Test {
         uint256 pid = _project();
         uint256 wid = _work(pid);
 
-        vm.prank(validator);
-        registry.validateWork(wid, 0, 0, true);
+        _approve(wid);
 
         vm.warp(block.timestamp + registry.DISPUTE_WINDOW() + 1);
         registry.finalizeWork(wid);
@@ -1236,8 +1359,7 @@ contract WorkRegistryV6Test is Test {
         uint256 pid = _project();
         uint256 wid = _work(pid);
 
-        vm.prank(validator);
-        registry.validateWork(wid, 0, 0, true);
+        _approve(wid);
 
         uint256 did = _open(wid, pid, projectOwner);
         _assign(did);
@@ -1266,8 +1388,7 @@ contract WorkRegistryV6Test is Test {
         // j1 — автор одобренной работы, проигрывает спор => rep 50 -> 25.
         vm.prank(j1);
         uint256 wid1 = registry.submitWork{value: DEPOSIT}(pid, "j1", 0);
-        vm.prank(validator);
-        registry.validateWork(wid1, 0, 0, true);
+        _approve(wid1);
 
         uint256 did1 = _open(wid1, pid, projectOwner);
         _assign(did1);
@@ -1331,7 +1452,7 @@ contract WorkRegistryV6Test is Test {
             before + unallocated,
             "unallocated only"
         );
-        assertEq(registry.burnedEth(), dep - jurorPool + 2 * stake, "cut + slashes burned");
+        assertEq(registry.burnedEth(), dep / 2 + 2 * stake, "slashes burned");
         assertEq(uint256(_status(wid)), uint256(WorkRegistryV6.WorkStatusV6.REJECTED), "status restored");
         assertFalse(registry.disputeResolved(wid), "can be disputed again");
         assertGt(registry.workDisputeWindowEnd(wid), oldEnd, "window extended");
@@ -1485,8 +1606,14 @@ contract WorkRegistryV6Test is Test {
             before + jurorPool,
             "unallocated only"
         );
-        assertEq(registry.burnedEth(), dep - jurorPool + 3 * stake, "cut + slashes burned");
-        assertEq(registry.pendingWithdrawals(address(this)), ownerBefore, "owner got nothing");
+        // F-16/F-1: потерянный winnerHalf учитывается как сожжённый; protocolCut
+        // (40%) уходит казне (owner реестра).
+        assertEq(registry.burnedEth(), dep / 2 + 3 * stake, "slashes burned");
+        assertEq(
+            registry.pendingWithdrawals(address(this)),
+            ownerBefore + (dep - dep / 2 - jurorPool),
+            "treasury got protocolCut"
+        );
         assertFalse(registry.disputeResolved(wid), "can be disputed again");
         assertEq(uint256(_status(wid)), uint256(WorkRegistryV6.WorkStatusV6.REJECTED), "status restored");
     }
@@ -1528,7 +1655,7 @@ contract WorkRegistryV6Test is Test {
             before + jurorPool,
             "unallocated pool only"
         );
-        assertEq(registry.burnedEth(), dep - jurorPool + 3 * stake, "cut + slashes burned");
+        assertEq(registry.burnedEth(), dep / 2 + 3 * stake, "slashes burned");
         assertEq(registry.totalLockedStakes(), 0, "stakes unlocked");
     }
 
@@ -1573,8 +1700,8 @@ contract WorkRegistryV6Test is Test {
         // S-3: слэш неявившегося + нераспределённый остаток + cut сжигаются.
         assertEq(
             registry.burnedEth(),
-            registry.JUROR_STAKE() + unallocated + house,
-            "non-revealer stake + unallocated + cut burned"
+            registry.JUROR_STAKE() + unallocated,
+            "non-revealer stake + unallocated burned"
         );
         assertEq(registry.pendingWithdrawals(author), before + dep / 2, "tie returns winnerHalf only");
         assertEq(registry.totalLockedStakes(), 0, "stakes unlocked");
@@ -1616,10 +1743,11 @@ contract WorkRegistryV6Test is Test {
         uint256 stake = registry.JUROR_STAKE();
         assertEq(
             registry.pendingWithdrawals(author),
-            before + dep / 2 + stake,
-            "winner got winnerHalf + slashed stake"
+            before + dep / 2 + dep / 5 + stake,
+            "winner got winnerHalf + 20% cut + slashed stake"
         );
-        assertEq(registry.pendingWithdrawals(address(this)), ownerBefore, "owner got no slash");
+        // Казна (owner реестра) получает вторые 20% protocolCut.
+        assertEq(registry.pendingWithdrawals(address(this)), ownerBefore + dep / 5, "treasury cut");
         assertEq(registry.lockedStakes(jury[2]), 0, "slashed juror unlocked");
     }
 
@@ -1630,8 +1758,7 @@ contract WorkRegistryV6Test is Test {
         uint256 pid = _project();
 
         uint256 first = _work(pid);
-        vm.prank(validator);
-        registry.validateWork(first, 0, 0, true);
+        _approve(first);
         assertEq(_projectEscrow(pid), 0, "escrow spent");
 
         uint256 wid = _work(pid);
@@ -1669,8 +1796,7 @@ contract WorkRegistryV6Test is Test {
         uint256 pid = _project();
         uint256 wid = _work(pid);
 
-        vm.prank(validator);
-        registry.validateWork(wid, 0, 0, true);
+        _approve(wid);
         assertEq(_escrow(wid), REWARD, "escrow reserved");
 
         uint256 did = _open(wid, pid, projectOwner);
@@ -1730,7 +1856,7 @@ contract WorkRegistryV6Test is Test {
             "unallocated only"
         );
         assertLt(registry.pendingWithdrawals(author), before + dep, "no profit over deposit");
-        assertEq(registry.burnedEth(), dep - jurorPool + 2 * stake, "cut + slashes burned");
+        assertEq(registry.burnedEth(), dep / 2 + 2 * stake, "slashes burned");
         assertEq(uint256(_status(wid)), uint256(WorkRegistryV6.WorkStatusV6.REJECTED), "status restored");
         assertFalse(registry.disputeResolved(wid), "can be disputed again");
     }
@@ -1777,8 +1903,7 @@ contract WorkRegistryV6Test is Test {
         uint256 pid = _project();
         uint256 wid = _work(pid);
 
-        vm.prank(validator);
-        registry.validateWork(wid, 0, 0, true);
+        _approve(wid);
 
         uint256 dep = registry.disputeDeposit(pid);
         uint256 winnerHalf = dep / 2;
@@ -1795,8 +1920,8 @@ contract WorkRegistryV6Test is Test {
         // а не одобривший валидатор.
         assertEq(
             registry.pendingWithdrawals(projectOwner),
-            ownerBefore + winnerHalf + unallocated,
-            "owner got winnerHalf + unallocated"
+            ownerBefore + winnerHalf + dep / 5 + unallocated,
+            "owner got winnerHalf + 20% cut + unallocated"
         );
         assertEq(registry.pendingWithdrawals(validator), 0, "validator got no ETH");
         assertEq(uint256(_status(wid)), uint256(WorkRegistryV6.WorkStatusV6.REJECTED), "rejected");
@@ -1849,8 +1974,8 @@ contract WorkRegistryV6Test is Test {
         // F-18: winnerHalf + unallocated + слэш неявившегося — все валидатору.
         assertEq(
             registry.pendingWithdrawals(validator),
-            validatorBefore + winnerHalf + unallocated + stake,
-            "validator got winnerHalf + unallocated + slashed stake"
+            validatorBefore + winnerHalf + dep / 5 + unallocated + stake,
+            "validator got winnerHalf + 20% cut + unallocated + slashed stake"
         );
         assertEq(registry.pendingWithdrawals(projectOwner), ownerBefore, "owner got no ETH");
         assertEq(uint256(_status(wid)), uint256(WorkRegistryV6.WorkStatusV6.REJECTED), "rejected");
@@ -1929,7 +2054,7 @@ contract WorkRegistryV6Test is Test {
 
             _resolve(did);
 
-            assertEq(registry.burnedEth(), stake + unallocated + house, "tie burn accounting");
+            assertEq(registry.burnedEth(), stake + unallocated, "tie burn accounting");
         }
 
         uint256 burnedAfterTie = registry.burnedEth();
@@ -1959,7 +2084,7 @@ contract WorkRegistryV6Test is Test {
 
             assertEq(
                 registry.burnedEth(),
-                burnedAfterTie + (dep - jurorPool) + 3 * stake,
+                burnedAfterTie + dep / 2 + 3 * stake,
                 "zero-reveal burn accounting"
             );
         }

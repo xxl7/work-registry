@@ -6,10 +6,35 @@
 > гейтов из раздела 8.
 
 - Дата: 22.11.2026
+- Версия: **V6.10** (продуктовое имя V7)
 - Контракты: `src/WorkRegistryV6.sol` (продуктовое имя V7), `src/WorkToken.sol`
 - Тесты: `test/WorkRegistryV6.t.sol`, `test/invariant/WorkRegistryInvariants.t.sol`
 - Инструменты: Foundry (unit / fuzz / invariant), Slither, ручной review
 - Смежные документы: `audit/false-positives.md`
+
+---
+
+## Шпора (V6.10)
+
+- **Кворум валидаторов (S-2):** `validateWork(approve=true)` требует
+  `VALIDATOR_QUORUM = 2` независимых подписей (`validatorApprovals`,
+  `approvalCount`); 1 подпись ⇒ работа остаётся `PENDING`; 2 ⇒
+  `APPROVED_PENDING`. Отклонение — 1 подпись. Отзыв — `removeValidatorApproval`;
+  автор не застревает (`cancelPendingWork` по таймауту).
+- **Апелляции (S-3):** `JUROR_STAKE = 0.5 ETH`, `JUROR_REWARD_BPS = 1000`.
+  `resolveDispute` ⇒ `RESOLVED_PENDING_APPEAL`; `appeal` (проигравшая сторона,
+  взнос `baseDeposit * 2^(round+1)`, жюри **3 → 5 → 7**, новый
+  seed/commit/reveal, `MAX_APPEALS = 2`, `APPEAL_WINDOW = 2 days`);
+  `finalizeDispute` ⇒ терминальные выплаты. Сценарий теста:
+  `test_AppealRaisesJuryAndBreakeven` (нужно ≥ 7 eligible арбитров в пуле).
+- **Расклад депозита (protocolCut 20/20):** 10% — жюри, 50% — победителю
+  (`winnerShare`), 40% `protocolCut` = **20% победителю + 20% казне** (owner),
+  без сжигания. Меньшинство и неявившиеся слэшатся (`burnedEth` растёт только
+  от слэша). `disputeBreakeven` = 80% депозита × число инстанций (×1/×2/×3).
+- **Вывод токенов (S-9):** `withdrawToken` использует `_pushExact`: при
+  fee-on-transfer реверт `TokenTransferShortfall`, обязательство сохраняется.
+- **Гейты mainnet:** S-1 (VRF вместо `blockhash`), S-11 (апгрейд/proxy) —
+  V8; внешний арбитраж (Kleros/UMA), price feed — V7.
 
 ---
 
@@ -322,8 +347,12 @@ R5-3 (F-13, глобальный `lastSeedBlock`): `leaveJuror` блокируе
   что можно сделать, — распределить уже внесённый эскроу проекта;
 - владелец проекта теперь теряет реальные WORK при каждом одобрении,
   поэтому у него есть прямой стимул оспаривать сомнительные работы;
-- один валидатор по-прежнему может одобрить любую работу в пределах
-  эскроу проекта — кворума нет (остаточный риск, см. S-6);
+- один валидатор больше не может одобрить работу в одиночку: `validateWork`
+  (approve) требует кворум `VALIDATOR_QUORUM = 2` независимых подписей
+  (`validatorApprovals`); при 1 подписи работа остаётся `PENDING`.
+  Отклонение (`approve = false`) — 1 подпись (быстрее). Валидатор может
+  отозвать подпись `removeValidatorApproval`, автор — отменить по таймауту
+  `cancelPendingWork`. V6.10, см. S-6;
 - F-15/A-4: `reward` ограничен снизу `MIN_REWARD = 1 ether` (иначе
   `RewardTooLow`); `depositAmount` может быть 0, число проектов
   неограниченно. Фиксированный порог 1 ether — анти-спам для testnet; для
@@ -338,18 +367,16 @@ R5-3 (F-13, глобальный `lastSeedBlock`): `leaveJuror` блокируе
 пополнению. Нужен экономический стимул/арбитраж и мониторинг
 `pendingRewardByProject`.
 
-**Testnet:** MITIGATED. Эскроу убирает инфляцию и выравнивает стимулы,
-но не заменяет мультивалидаторное одобрение и anti-spam.
-**Mainnet — Gate (остаточный):** модель онбординга/стейкинга валидаторов,
-кворум или optimistic-челлендж, anti-spam для `registerProject`/
-`submitWork`, политика пополнения эскроу. Пороги `MIN_REWARD = 1 ether` и
-`MIN_DEPOSIT = 0.0001 ETH` (A-4) — **NO-GO для mainnet**: константы
-testnet-уровня, требуется экономически обоснованный анти-спам
-(стейкинг/депозит за регистрацию), а не фиксированный минимум.
-R5-1/R5-2 (S-2/S-1): кворум валидаторов и случайность жюри — известные
-гейты mainnet, сознательно **не** исправлены в V6.6. Для mainnet нужен
-многосторонний кворум валидаторов и Chainlink VRF (S-1); фиксируются как
-обязательные пункты раздела 8 и выносятся в V7.
+**Testnet:** MITIGATED. Эскроу убирает инфляцию и выравнивает стимулы;
+кворум валидаторов 2 из N (V6.10) закрывает одиночное одобрение, но не
+заменяет экономически обоснованный anti-spam.
+**Mainnet — Gate (остаточный):** модель онбординга/стейкинга валидаторов
+(расширение кворума до M из N), optimistic-челлендж, anti-spam для
+`registerProject`/`submitWork`, политика пополнения эскроу. Пороги
+`MIN_REWARD = 1 ether` и `MIN_DEPOSIT = 0.0001 ETH` (A-4) — **NO-GO для
+mainnet**: константы testnet-уровня.
+S-1 (случайность жюри, VRF) и S-11 (апгрейд/proxy) остаются гейтами mainnet
+и выносятся в V7/V8.
 
 ### S-3. Подкуп и сговор жюри, апелляции — MITIGATED (testnet)
 
@@ -368,28 +395,32 @@ R5-1/R5-2 (S-2/S-1): кворум валидаторов и случайност
 deposit     = clamp(0.5% * reward, 0.01 ETH, 5 ETH)
 jurorPool   = deposit * JUROR_REWARD_BPS / 10_000 = deposit / 10   (10%)
 winnerShare = deposit * WINNER_SHARE_BPS / 10_000 = deposit / 2    (50%)
-protocolCut = deposit - jurorPool - winnerShare   = 40% (сжигается)
+protocolCut = deposit - jurorPool - winnerShare   = 40%
+              = 20% победителю + 20% казне (owner реестра), без сжигания (V6.10)
 ```
 
 Раскрывшие за большинство делят `jurorPool`; **меньшинство (раскрывшие против
 большинства) теряет весь стейк** в `burnedEth`; неявившийся арбитр также
 слэшится (в пользу победившей стороны). Победившая сторона получает
-`winnerShare` + нераспределённый `jurorPool` + слэш неявившихся, накопленные
-по всем решённым инстанциям.
+`winnerShare + protocolCut/2` (= 70% депозита) + нераспределённый `jurorPool`
++ слэш неявившихся, накопленные по всем решённым инстанциям. В `burnedEth`
+уходит только слэш — `protocolCut` больше не сжигается.
 
 **Порог подкупа `disputeBreakeven(projectId) → bribeCost`:**
 
 ```
-perInstance = 2 * jurorPayout + deposit / 2     (jurorPayout = jurorPool / 2)
-bribeCost   = perInstance * (MAX_APPEALS + 1)
+effWinnerShare = winnerShare + protocolCut / 2 = 70% депозита
+perInstance    = jurorPool + effWinnerShare     = 80% депозита
+bribeCost      = perInstance * (MAX_APPEALS + 1)
 ```
 
 Апелляции множат порог по числу инстанций: 0 инстанций = 1x, 1 апелляция =
 2x, 2 апелляции = 3x. Значения для reward **1 / 10 / 100 / 1000 ETH**:
-**`0.018 / 0.09 / 0.9 / 9 ETH`**. **Апелляции повышают `bribeCost` в 2-3 раза,
+**`0.024 / 0.12 / 1.2 / 12 ETH`**. **Апелляции повышают `bribeCost` в 2-3 раза,
 но не закрывают подкуп полностью**: при `reward` выше `bribeCost` подкуп
-экономически выгоден. Дополнительно: жюри публично после `assignJury`
-(2 дня на контакт), но `JUROR_STAKE = 0.5 ETH` для крупных наград мал.
+экономически выгоден. Кворум валидаторов (S-2) на цену подкупа жюри не
+влияет. Дополнительно: жюри публично после `assignJury` (2 дня на контакт),
+но `JUROR_STAKE = 0.5 ETH` для крупных наград мал.
 
 **Допущение (E-3):** `reward` в WORK, депозит и стейк в ETH; формулы валидны
 только при `1 WORK == 1 ETH`. При реальном курсе порог выгодности подкупа
@@ -509,18 +540,20 @@ bribeCost   = perInstance * (MAX_APPEALS + 1)
 Учесть в мониторинге: `rewardEscrow`, `pendingReward`,
 `pendingRewardByProject` и `openDisputesByProject` по проектам.
 
-### S-9. Нестандартные ERC20 — ACCEPTED (testnet)
+### S-9. Нестандартные ERC20 — MITIGATED (testnet)
 
 Контракт рассчитан на стандартный `WorkToken`. Эскроу использует
-`safeTransferFrom` при регистрации/пополнении и `safeTransfer` при выводе.
+`_pullExact` (safeTransferFrom + проверка прироста) при регистрации/
+пополнении и `_pushExact` (safeTransfer + проверка прироста у получателя)
+при выводе.
 
-- fee-on-transfer: `registerProject` и `topUpRewardEscrow` зачисляют
+- fee-on-transfer: `registerProject`/`topUpRewardEscrow` зачисляют
   фактический прирост `balanceOf(registry)`; если получено меньше номинала,
-  вызов ревертит `TokenTransferShortfall(received, expected)`. Поэтому
-  эскроу всегда обеспечен реально полученными токенами.
-- `withdrawToken` остаётся отдельным риском: pull-выплата отправляет
-  номинальную сумму, и при fee-on-transfer получатель может получить
-  меньше (реестр при этом списывает полную сумму обязательства).
+  вызов ревертит `TokenTransferShortfall(received, expected)`.
+- `withdrawToken` (V6.10) тоже использует `_pushExact`: при fee-on-transfer
+  получатель недобрал бы — функция ревертит `TokenTransferShortfall`, весь
+  вызов откатывается, обязательство `pendingTokenWithdrawals` сохраняется.
+  Пользователь не теряет средства молча.
 - rebasing/blacklist-токены не поддерживаются.
 - approve-паттерн: владелец проекта обязан заранее сделать `approve`;
   для нестандартных токенов (USDT-подобные `approve`-семантики) это
@@ -531,9 +564,9 @@ bribeCost   = perInstance * (MAX_APPEALS + 1)
 **non-rebasing** (и без blacklist/паузы). `WorkToken` этому соответствует:
 стандартный `ERC20Capped` без комиссий и rebasing. Для mainnet использовать
 только собственный проверенный токен; не подключать произвольные ERC20.
-Проверка прироста баланса при эскроу реализована (`_pullExact`), но
-`withdrawToken` для fee-on-transfer токенов по-прежнему не гарантирует
-получателю номинал, поэтому такие токены запрещены.
+Проверка прироста реализована и на входе (`_pullExact`), и на выходе
+(`_pushExact`), но при fee-on-transfer выплаты будут реверсить (DoS), поэтому
+такие токены всё равно запрещены.
 
 ### S-10. Reorg и finality — ACCEPTED (testnet)
 
@@ -543,7 +576,7 @@ Seed-блок может быть реорганизован; на L2 возмо
 **Mainnet — Gate:** учитывать finality, не открывать споры на нефинальных
 блоках, рассмотреть VRF (S-1).
 
-### S-11. Нет апгрейда и миграции — ACCEPTED (testnet)
+### S-11. Нет апгрейда и миграции — GATE (V8)
 
 Контракты не proxy: исправление требует нового деплоя. Средства в
 `pendingWithdrawals` остаются в старом контракте; автоматической миграции
@@ -719,8 +752,8 @@ Fuzz: `testFuzz_ResolveDisputeNeverRevertsOnEscrowShortfall` — 4 режима
 - Forge lint выдаёт предупреждения (в т.ч. `state mutability can be
   restricted to pure`), они не блокируют сборку; exit code 1 у `forge build`
   связан с линтером, а не с ошибками компиляции.
-- Размер runtime `WorkRegistryV6` (V6.9): **20 408 B**, запас
-  EIP-170 — **4 168 B** (`forge build --sizes`, `optimizer_runs = 200`,
+- Размер runtime `WorkRegistryV6` (V6.10): **21 314 B**, запас
+  EIP-170 — **3 262 B** (`forge build --sizes`, `optimizer_runs = 200`,
   `via_ir = true`). `WorkToken` — 5 649 B (запас 18 927 B). Жёсткий минимум
   2 048 B и мягкий порог 2 500 B соблюдены.
 - F-11: `via_ir=true` обязателен для деплоя. Legacy (`via_ir=false`) даёт
@@ -804,6 +837,17 @@ Safe harbor: исследование в рамках testnet и без вред
 
 ## 10. Changelog
 
+- **2026-11-27 — V6.10 (P16): кворум валидаторов, protocolCut 20/20, _pushExact.**
+  S-2: `validateWork(approve)` требует `VALIDATOR_QUORUM = 2` подписей
+  (`validatorApprovals`, `approvalCount`, событие `ValidatorApproved`),
+  `removeValidatorApproval`; REJECTED — 1 подпись. S-3: `protocolCut` (40%)
+  больше не сжигается — 20% победителю + 20% казне (`owner`),
+  `disputeBreakeven` пересчитан (80% депозита × инстанции): 0.024/0.12/1.2/12.
+  S-9: `withdrawToken` использует `_pushExact` (fee-on-transfer ⇒
+  `TokenTransferShortfall`). S-11 → GATE (V8). Новые тесты: `test_ValidatorQuorum`,
+  `test_RemoveValidatorApproval`, `test_WithdrawTokenRejectsFeeOnTransfer`.
+  115/115, инварианты 1000×100, 0 reverts. index-v6.html ABI → V6.10,
+  `script/DeployV6.s.sol` (WorkToken initialAdmin=Safe, registry owner=Safe).
 - **2026-11-27 — V6.9 (P15): апелляции (S-3) + новая экономика жюри.**
   `JUROR_STAKE = 0.5 ETH`, `JUROR_REWARD_BPS = 1000` (10% депозита).
   `resolveDispute` переводит решённый спор в `RESOLVED_PENDING_APPEAL`;

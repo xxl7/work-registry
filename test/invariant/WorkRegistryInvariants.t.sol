@@ -15,6 +15,7 @@ contract WorkRegistryHandler {
     address public immutable projectOwner;
     address public immutable author;
     address public immutable validator;
+    address public immutable validator2;
     address[4] public jurors;
     uint256 public immutable projectId;
     uint256 public immutable workDeposit;
@@ -35,6 +36,7 @@ contract WorkRegistryHandler {
         address _projectOwner,
         address _author,
         address _validator,
+        address _validator2,
         address[4] memory _jurors,
         uint256 _projectId,
         uint256 _workDeposit,
@@ -44,6 +46,7 @@ contract WorkRegistryHandler {
         projectOwner = _projectOwner;
         author = _author;
         validator = _validator;
+        validator2 = _validator2;
         projectId = _projectId;
         workDeposit = _workDeposit;
         feeBps = _feeBps;
@@ -78,8 +81,16 @@ contract WorkRegistryHandler {
         (, WorkRegistryV6.WorkStatusV6 st) = _workState(wid);
         if (st != WorkRegistryV6.WorkStatusV6.PENDING) return;
 
-        vm.prank(validator);
-        try registry.validateWork(wid, 0, 0, approve) {} catch {}
+        if (approve) {
+            // S-2: кворум 2 из N.
+            vm.prank(validator);
+            try registry.validateWork(wid, 0, 0, true) {} catch {}
+            vm.prank(validator2);
+            try registry.validateWork(wid, 0, 0, true) {} catch {}
+        } else {
+            vm.prank(validator);
+            try registry.validateWork(wid, 0, 0, false) {} catch {}
+        }
 
         _progressAll();
     }
@@ -418,6 +429,7 @@ contract WorkRegistryInvariantsTest is Test {
     address projectOwner = address(0xA11CE);
     address author = address(0xB0B);
     address validator = address(0xCA401);
+    address validator2 = address(0xCA402);
     address j1 = address(0x1111);
     address j2 = address(0x2222);
     address j3 = address(0x3333);
@@ -433,12 +445,14 @@ contract WorkRegistryInvariantsTest is Test {
         registry = new WorkRegistryV6(address(token), address(this));
 
         registry.queueRepGrant(validator, 100);
+        registry.queueRepGrant(validator2, 100);
         registry.queueRepGrant(j1, 50);
         registry.queueRepGrant(j2, 50);
         registry.queueRepGrant(j3, 50);
         registry.queueRepGrant(j4, 50);
         vm.warp(block.timestamp + registry.REP_GRANT_DELAY() + 1);
         registry.executeRepGrant(validator);
+        registry.executeRepGrant(validator2);
         registry.executeRepGrant(j1);
         registry.executeRepGrant(j2);
         registry.executeRepGrant(j3);
@@ -460,6 +474,8 @@ contract WorkRegistryInvariantsTest is Test {
         projectId = registry.registerProject(REWARD, WORK_DEPOSIT, FEE_BPS);
         vm.prank(projectOwner);
         registry.addValidator(projectId, validator);
+        vm.prank(projectOwner);
+        registry.addValidator(projectId, validator2);
 
         vm.prank(j1);
         registry.becomeJuror{value: 0.5 ether}();
@@ -476,7 +492,7 @@ contract WorkRegistryInvariantsTest is Test {
 
         address[4] memory js = [j1, j2, j3, j4];
         handler = new WorkRegistryHandler(
-            registry, projectOwner, author, validator, js, projectId, WORK_DEPOSIT, FEE_BPS
+            registry, projectOwner, author, validator, validator2, js, projectId, WORK_DEPOSIT, FEE_BPS
         );
 
         targetContract(address(handler));
@@ -642,6 +658,7 @@ contract WorkRegistryEscrowShortfallFuzzTest is Test {
     address projectOwner = address(0xA11CE);
     address author = address(0xB0B);
     address validator = address(0xCA401);
+    address validator2 = address(0xCA402);
     address j1 = address(0x1111);
     address j2 = address(0x2222);
     address j3 = address(0x3333);
@@ -742,6 +759,8 @@ contract WorkRegistryEscrowShortfallFuzzTest is Test {
             uint256 drain = reg.submitWork{value: WORK_DEPOSIT}(pid, "ipfs://drain", 0);
             vm.prank(validator);
             reg.validateWork(drain, 0, 0, true);
+            vm.prank(validator2);
+            reg.validateWork(drain, 0, 0, true);
         }
 
         if (mode == 2) {
@@ -753,12 +772,14 @@ contract WorkRegistryEscrowShortfallFuzzTest is Test {
 
     function _seedWorld(WorkRegistryV6 reg, WorkToken wt) internal returns (uint256 pid) {
         reg.queueRepGrant(validator, 100);
+        reg.queueRepGrant(validator2, 100);
         reg.queueRepGrant(j1, 50);
         reg.queueRepGrant(j2, 50);
         reg.queueRepGrant(j3, 50);
         reg.queueRepGrant(j4, 50);
         vm.warp(block.timestamp + reg.REP_GRANT_DELAY() + 1);
         reg.executeRepGrant(validator);
+        reg.executeRepGrant(validator2);
         reg.executeRepGrant(j1);
         reg.executeRepGrant(j2);
         reg.executeRepGrant(j3);
@@ -780,6 +801,8 @@ contract WorkRegistryEscrowShortfallFuzzTest is Test {
         pid = reg.registerProject(REWARD, WORK_DEPOSIT, FEE_BPS);
         vm.prank(projectOwner);
         reg.addValidator(pid, validator);
+        vm.prank(projectOwner);
+        reg.addValidator(pid, validator2);
 
         vm.prank(j1);
         reg.becomeJuror{value: 0.5 ether}();
