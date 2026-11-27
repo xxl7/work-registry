@@ -5,7 +5,7 @@
 > не имеют реальной стоимости. Любой mainnet-деплой требует выполнения
 > гейтов из раздела 8.
 
-- Дата: 20.11.2026
+- Дата: 22.11.2026
 - Контракты: `src/WorkRegistryV6.sol` (продуктовое имя V7), `src/WorkToken.sol`
 - Тесты: `test/WorkRegistryV6.t.sol`, `test/invariant/WorkRegistryInvariants.t.sol`
 - Инструменты: Foundry (unit / fuzz / invariant), Slither, ручной review
@@ -44,12 +44,14 @@ Owner — единственная привилегированная роль �
 | `queueRepGrant(user, amount)` | таймлок `REP_GRANT_DELAY = 2 days`; при активной очереди ревертит `PendingRepGrantExists` (сначала `cancelRepGrant`) |
 | `cancelRepGrant(user)` | мгновенно |
 | `executeRepGrant(user)` | permissionless после eta; начисляет `rep += amount` |
-| получать комиссии, протокольную долю депозита, слэши и escrow проигравшей стороны | через `pendingWithdrawals` / `pendingTokenWithdrawals` |
+| получать комиссии за работы (`fee`) | через `pendingTokenWithdrawals`; `unallocated` и слэши неявившихся арбитров идут победителю спора, не owner (F-2/F-14) |
 
 Что owner **не** может:
 
 - выбрать состав жюри (жюри выбирается по blockhash и исключает owner);
 - забрать `pendingWithdrawals` / `pendingTokenWithdrawals` пользователей;
+- получить escrow проигравшей стороны: при победе валидатора escrow
+  возвращается в `project.rewardEscrow` либо владельцу проекта (см. 3.2);
 - отказаться от ownership (`renounceOwnership` всегда ревертит);
 - заминтить токены напрямую: реестр вообще не минтит WORK, награды —
   эскроу владельца проекта (см. 3.2);
@@ -84,13 +86,25 @@ Owner — единственная привилегированная роль �
 требует эскроу награды: `reward` WORK списывается с владельца проекта
 через `safeTransferFrom` (нужен предварительный `approve`). Владелец проекта:
 
-- задаёт `reward ≤ 1000 WORK`, `depositAmount`, `feeBps ≤ 2%`;
+- задаёт `MIN_REWARD = 1 ether ≤ reward ≤ 1000 WORK`, `depositAmount`,
+  `feeBps ≤ 2%`;
 - финансирует награды: `registerProject` и `topUpRewardEscrow`;
 - при деактивации проекта получает остаток эскроу через
   `pendingTokenWithdrawals` (pull);
-- включает/выключает проект;
-- добавляет/удаляет валидаторов (валидатору нужен `rep ≥ 100`);
+- включает/выключает проект: включение требует `rewardEscrow ≥ reward`
+  (`InsufficientRewardEscrow`); выключение запрещено при
+  `pendingRewardByProject > 0` (`PendingRewardOutstanding`), при открытом
+  споре (`OpenDisputeOutstanding`) и пока не истекло окно спора по
+  отклонённой работе (`projectLastRejectWindowEnd`, `DisputeWindowOpen`);
+- добавляет/удаляет валидаторов (валидатору нужен `rep ≥ 100`); изменять
+  список валидаторов нельзя, пока по проекту есть открытый спор
+  (`OpenDisputeOutstanding`);
 - может открыть спор на одобренную работу в течение `DISPUTE_WINDOW = 24h`.
+
+Автор работы, зависшей в `PENDING`, может вернуть депозит через
+`cancelPendingWork`, если проект деактивирован или истёк
+`PENDING_WORK_TIMEOUT = 7 days`; работа переходит в неспоримое состояние
+`CANCELLED`.
 
 ### 2.4. Валидаторы
 
@@ -98,8 +112,14 @@ Owner — единственная привилегированная роль �
 валидатора достаточно: кворума нет. Одобрение **списывает** `reward` из
 эскроу проекта (`project.rewardEscrow`); минта нет. Если эскроу меньше
 награды, `validateWork(approve)` ревертит `InsufficientRewardEscrow` —
-проект обязан пополнить резерв. Валидатор не имеет денежного стейка; его
-риск ограничен репутацией (при проигрыше спора срезается половина rep).
+проект обязан пополнить резерв. `validateWork` требует актуальной
+репутации: `rep[msg.sender] ≥ VALIDATOR_REP`, поэтому слэшнутый валидатор
+не сможет валидировать до восстановления rep. Валидатор не имеет денежного
+стейка; его риск ограничен репутацией (при проигрыше спора срезается
+половина rep). Approval-rep начисляется не при `validateWork`, а при
+`finalizeWork`/разрешении спора, поэтому отменённая или переоткрытая
+работа не даёт rep. Спор на `REJECTED`-работу, которую автор выигрывает,
+слэшит валидатора и **не** начисляет ему `+1 rep`.
 
 ### 2.5. Permissionless-вызовы
 
@@ -108,6 +128,8 @@ Owner — единственная привилегированная роль �
 - `assignJury(disputeId)` после созревания seed-блока;
 - `commitVote` / `revealVote` — только выбранные арбитры;
 - `resolveDispute`, `cancelDispute` — после дедлайнов;
+- `cancelPendingWork` — только автор зависшей `PENDING`-работы (после
+  таймаута или при неактивном проекте);
 - `claimReward` — для отложенной награды после пополнения эскроу;
 - `executeRepGrant` — после eta;
 - `withdraw` / `withdrawToken` — только свои балансы.
@@ -119,30 +141,86 @@ Owner — единственная привилегированная роль �
 ### 3.1. ETH
 
 - `submitWork` принимает `depositAmount` проекта; при approve/reject депозит
-  возвращается автору через `pendingWithdrawals`.
+  возвращается автору через `pendingWithdrawals`; зависшую `PENDING`-работу
+  автор может вернуть через `cancelPendingWork` (см. 2.3).
 - `openDispute` принимает депозит спора (0.5% награды, min 0.01, max 5 ETH).
 - При разрешении спора: `winnerHalf` (50%) — победителю, `jurorPool` (50%) —
-  раскрывшим голос арбитрам, остаток (округление + стейки не раскрывших) —
-  owner.
+  арбитрам, раскрывшим голос **за победившую сторону**; неявившиеся арбитры
+  слэшатся, и их стейк вместе с нераспределённым остатком (`unallocated`)
+  уходит **победившей стороне**, не `owner` (F-2); раскрывшие за меньшинство
+  награду не получают (но и стейк не теряют).
+- F-14/A-3: экономический победитель (`winner`) — `author` при победе
+  автора, владелец проекта при победе валидатора на `APPROVED_PENDING`
+  (инициатор спора), иначе отклонивший валидатор; именно `winner` получает
+  `unallocated` и слэш неявившихся (передаётся в `_settleJury`).
+- При неявке жюри (`totalVotes < 2`) решение не принимается, работа
+  возвращается в прежний статус, окно спора продлевается. F-12/A-1: и при
+  0, и при 1 reveal инициатору возвращается `unallocated` плюс слэш
+  неявившихся **не более `winnerHalf`** (симметрично); сам `winnerHalf` не
+  возвращается и учитывается как сожжённый (`burnedEth`, F-16), поэтому
+  спор не бесплатен.
+- F-9: при `totalVotes < 2` слэш неявившихся возвращается инициатору
+  **совокупно не более `winnerHalf`**, остаток учитывается в `burnedEth`;
+  при ничьей 1-1 весь слэш неявившегося уходит в `burnedEth`. F-16/A-5:
+  `burnedEth += winnerHalf` при недоборе (потерянная половина депозита) и
+  `burnedEth += unallocated` при ничьей 1-1. `burnedEth` остаётся на
+  контракте, но не входит в `pendingWithdrawals` и не может быть выведен.
+  Совокупный возврат инициатору из слэша не превышает `winnerHalf`.
+- F-13/A-2: `leaveJuror` запрещён в коротком окне `SEED_DELAY + 1` блок,
+  пока есть открытый спор (`lastSeedBlock`, `openDisputeCount`): арбитр не
+  может покинуть пул между `openDispute` и `assignJury`.
 - Все ETH-выплаты — pull: `pendingWithdrawals[user]`, вывод через `withdraw()`.
-- Контракт также хранит депозиты работ и `receive()` принимает ETH без учёта.
+- F-17/A-7: `receive()` удалён — прямые ETH-переводы ревертят (лучше, чем
+  запирать средства без учёта); `withdraw` выдаёт только `pendingWithdrawals`.
 
 ### 3.2. Токены WORK
 
 - Награда **не минтится**: владелец проекта вносит её в эскроу при
   `registerProject` (и может пополнить через `topUpRewardEscrow`).
   Владелец платит за награду заранее и теряет эти средства при выплате.
+  F-15/A-4: `reward ≥ MIN_REWARD = 1 ether` (иначе `RewardTooLow`) и
+  `reward ≤ MAX_REWARD`; enum `ValidationMode` и поле `mode` удалены.
 - `validateWork(approve)` списывает `reward` из `project.rewardEscrow` и
   резервирует его в `work.escrow`; минта нет, `totalSupply` не растёт.
+  Повторное включение проекта (`setProjectActive(true)`) требует
+  `rewardEscrow ≥ reward`, иначе `InsufficientRewardEscrow`.
 - После окна спора `finalizeWork` → `_releaseEscrow` (автору `reward - fee`,
   owner `fee`).
-- При победе валидатора в споре escrow уходит owner (протоколу), а не
-  владельцу проекта.
+- При победе валидатора в споре escrow **не** уходит протоколу: он
+  возвращается в `project.rewardEscrow` (`RewardEscrowReturned`). Проект, по
+  которому решается спор, всегда активен (деактивация запрещена при
+  `openDisputesByProject > 0`), поэтому недостижимая `!p.active`-ветка удалена
+  (F-4). Протокол не получает escrow проигравшей стороны.
+- F-14/A-3: при победе валидатора на `APPROVED_PENDING` экономический
+  победитель — владелец проекта: он получает `unallocated` и слэш
+  неявившихся, а одобривший (ошибочно) валидатор слэшится по rep и ETH не
+  получает.
+- F-18/R5-4: при победе валидатора на `REJECTED` экономический победитель —
+  отклонивший валидатор (`winner = w.validatorOf`). `winnerHalf` теперь
+  начисляется ему (`_credit(winner, winnerHalf)`), симметрично F-14, а не
+  владельцу проекта; `unallocated` и слэш неявившихся также идут `winner`.
+  Владелец проекта ETH не получает.
 - При нехватке эскроу в споре награда не теряется: `pendingReward`,
   `claimReward()` (permissionless, средства всегда автору) после
-  `topUpRewardEscrow`.
+  `topUpRewardEscrow`. Отложенная сумма учитывается в `totalTokenObligations`
+  через счётчик `deferredObligations` (F-3): `balanceOf + deferredObligations`
+  обязано покрывать `totalTokenObligations`.
+- `claimReward` запрещён, пока по проекту есть открытый спор
+  (`openDisputesByProject > 0`, F-10/N-3): иначе выплата отложенной награды
+  могла бы израсходовать `rewardEscrow`, зарезервированный под другую работу.
+  После разрешения спора claim снова доступен.
 - При деактивации проекта остаток `rewardEscrow` возвращается владельцу
   через `pendingTokenWithdrawals`.
+- Ранняя отмена спора (F-6/TM-3): если после фильтра `assignJury`
+  подходящих арбитров меньше `JURY_SIZE`, `cancelDispute` разрешён сразу
+  после зрелости seed-блока, не дожидаясь `SEED_WINDOW`.
+- Терминальное решение по `REJECTED`-работе сбрасывает
+  `projectLastRejectWindowEnd` (F-7/TM-4), если это окно последнее по
+  проекту; более поздняя отклонённая работа сохраняет право на спор и
+  защиту от деактивации.
+- Окно оспаривания после `cancelDispute` продлевается только один раз на
+  `workId` (F-8/TM-1, флаг `windowExtended`); повторная отмена возвращает
+  депозит, но окно не двигает.
 - Все токен-выплаты — pull: `pendingTokenWithdrawals[user]`, `withdrawToken()`.
 
 ### 3.3. Нехватка эскроу
@@ -186,12 +264,29 @@ Owner — единственная привилегированная роль �
 - reorg может изменить seed-блок (см. S-10).
 
 Что уже сделано: задержка seed, commit-reveal голосование, исключение
-стейкхолдеров, ограничение пула, отмена при пропущенном окне.
+стейкхолдеров, ограничение пула, отмена при пропущенном окне, запрет
+`addValidator`/`removeValidator` при открытом споре, а также `jurorJoinedBlock`:
+в `assignJury` участвуют только арбитры, вступившие в пул строго до блока
+`openDispute` (`jurorJoinedBlock < seedBlock - SEED_DELAY`), поэтому
+post-seed sybil-арбитры не могут перебирать состав жюри. F-13/A-2:
+`leaveJuror` дополнительно запрещён в коротком окне `SEED_DELAY + 1` блок,
+пока есть открытый спор, поэтому арбитр не может выйти из пула между
+`openDispute` и `assignJury`.
 
 **Решение:** для testnet blockhash **принят**. Для mainnet — **Gate**:
 Chainlink VRF v2.5 (предпочтительно) либо отдельное письменное решение
 о принятии blockhash с ограничениями (L1/finality, малый `MAX_REWARD`,
-keeper SLA). Без этого mainnet не запускать.
+keeper SLA). При переходе на VRF выбор жюри должен происходить **атомарно**
+в `fulfillRandomWords`: состав берётся из пула, зафиксированного до запроса
+случайности, чтобы не оставалось окна между получением seed и `assignJury`.
+Без этого mainnet не запускать.
+
+R5-3 (F-13, глобальный `lastSeedBlock`): `leaveJuror` блокируется глобально,
+если есть **любой** открытый спор и его seed «свежий» — это упрощает учёт, но
+означает, что один открытый спор временно запрещает выход из пула всем
+арбитрам. Для testnet это принятый trade-off (окно `SEED_DELAY + 1` блок).
+**Mainnet — Gate (V7):** заменить на per-dispute учёт либо cap
+`unassignedDisputes`, чтобы чужой спор не блокировал выход.
 
 ### S-2. Инфляция наград и доверие к валидатору — MITIGATED
 
@@ -222,8 +317,11 @@ keeper SLA). Без этого mainnet не запускать.
   поэтому у него есть прямой стимул оспаривать сомнительные работы;
 - один валидатор по-прежнему может одобрить любую работу в пределах
   эскроу проекта — кворума нет (остаточный риск, см. S-6);
-- `depositAmount` может быть 0, `reward` — от 1 wei, проектов может быть
-  неограниченно; это anti-spam/gas-вопрос, а не эмиссия.
+- F-15/A-4: `reward` ограничен снизу `MIN_REWARD = 1 ether` (иначе
+  `RewardTooLow`); `depositAmount` может быть 0, число проектов
+  неограниченно. Фиксированный порог 1 ether — анти-спам для testnet; для
+  mainnet такой выбор — **NO-GO** (нужен экономически обоснованный
+  anti-spam/стейкинг, см. гейты ниже).
 
 **Остаточный риск (переформулирован после п.9):** если эскроу проекта уже
 исчерпан, отложенная награда (`pendingReward`) не имеет выделенного
@@ -237,25 +335,53 @@ keeper SLA). Без этого mainnet не запускать.
 но не заменяет мультивалидаторное одобрение и anti-spam.
 **Mainnet — Gate (остаточный):** модель онбординга/стейкинга валидаторов,
 кворум или optimistic-челлендж, anti-spam для `registerProject`/
-`submitWork`, минимальный `reward`, политика пополнения эскроу.
+`submitWork`, политика пополнения эскроу. Пороги `MIN_REWARD = 1 ether` и
+`MIN_DEPOSIT = 0.0001 ETH` (A-4) — **NO-GO для mainnet**: константы
+testnet-уровня, требуется экономически обоснованный анти-спам
+(стейкинг/депозит за регистрацию), а не фиксированный минимум.
+R5-1/R5-2 (S-2/S-1): кворум валидаторов и случайность жюри — известные
+гейты mainnet, сознательно **не** исправлены в V6.6. Для mainnet нужен
+многосторонний кворум валидаторов и Chainlink VRF (S-1); фиксируются как
+обязательные пункты раздела 8 и выносятся в V7.
 
 ### S-3. Подкуп и сговор жюри, отсутствие апелляций — ACCEPTED (testnet)
 
 Жюри — 3 арбитра, решение большинством (нужны 2 из 3). Апелляций нет.
 Депозит спора — 0.5% награды (50% победителю, 50% жюри).
 
-Модель подкупа из `disputeEconomics`:
+Модель подкупа из `disputeEconomics` (стейк раскрывшего арбитра **не** под
+риском: слэш только за нераскрытие, поэтому в цену подкупа стейк не входит):
 
 ```
 выигрыш инициатора при успешном подкупе ≈ reward - deposit/2
-цена подкупа двух арбитров      ≈ 2 * (jurorPayout + JUROR_STAKE)
-breakevenReward                 ≈ 0.1083 ETH (108_333_333_333_333_332 wei)
+цена подкупа двух арбитров             ≈ 2 * jurorPayout
+jurorPayout (большинство, 2-1)          = jurorPool / 2 = deposit / 4
 ```
 
-При `reward > ~0.1083 ETH` подкуп двух арбитров экономически выгоден;
+`disputeEconomics` возвращает только `deposit`, `jurorPool`, `jurorPayout`:
+при принятом решении весь `jurorPool` делится только между раскрывшими **за
+победившую сторону**, поэтому в решении 2-1 каждый из двух арбитров
+большинства получает `deposit/4`, а арбитр меньшинства — 0 (стейк при этом
+не слэшится, он теряет только награду). Награда жюри не делится на
+`JURY_SIZE` при решении; деление на всех раскрывших применяется только в
+ветке отмены.
+
+**Почему нет `breakevenReward` (V6.7 / #7):** прежнее поле возвращало
+константу `MIN_DISPUTE_DEPOSIT = 0.01 ETH`, не зависящую от `reward`, что
+вводило в заблуждение. Точка окупаемости подкупа — решение уравнения
+`reward = 2 * jurorPayout + deposit/2` при конкретном `reward` (и курсе
+WORK/ETH); её должен вычислять вызывающий из трёх возвращаемых значений.
+При `reward` выше этой точки подкуп двух арбитров экономически выгоден;
 0.5% депозита это не предотвращает. Дополнительно: жюри публично после
 `assignJury`, что даёт 2 дня на контакт с арбитрами; `JUROR_STAKE`
-всего 0.05 ETH; выплата честному арбитру может быть меньше 0.002 ETH.
+всего 0.05 ETH, но стейк раскрывшего не теряется.
+
+**Допущение (E-3):** `reward` в WORK, депозит и стейк в ETH; формулы валидны
+только при `1 WORK == 1 ETH`. При реальном курсе порог выгодности подкупа
+равен `0.01 ETH / price(WORK)` (для минимального депозита), поэтому контракт
+не может служить оракулом. В V7 для корректной экономики спора требуется
+внешний price feed (или деноминация награды/депозита в одной валюте); на
+тонком рынке WORK курс манипулируем, что сдвигает порог выгодности подкупа.
 
 **Testnet:** принято.
 **Mainnet — Gate:** увеличить стейк/награду, расширить жюри, ввести
@@ -301,7 +427,12 @@ breakevenReward                 ≈ 0.1083 ETH (108_333_333_333_333_332 wei)
 
 ### S-6. Фарминг репутации и sybil-валидаторы — ACCEPTED (testnet)
 
-- одобрение даёт автору +30 rep, валидатору +1;
+- одобрение даёт автору +30 rep, валидатору +1; начисление происходит только
+  при `finalizeWork`/разрешении спора (не при `validateWork`), поэтому
+  отменённая или переоткрытая работа rep не даёт;
+- `validateWork` требует `rep ≥ VALIDATOR_REP` (актуальная, а не только на
+  момент `addValidator`), `assignJury` отбирает арбитров с
+  `rep ≥ MIN_JURY_REP`, поэтому слэшнутый участник выпадает из обеих ролей;
 - валидатором можно стать при `rep ≥ 100`; начальную rep выдаёт owner;
 - нет стейка валидатора и нет кворума: один валидатор решает;
 - сговор автор+валидатор позволяет накапливать rep и влиять на пул жюри
@@ -316,8 +447,9 @@ breakevenReward                 ≈ 0.1083 ETH (108_333_333_333_333_332 wei)
 - `assignJury` должен быть вызван в течение 240 блоков после seed-блока;
 - в пуле максимум 200 арбитров, один арбитр — только в одном активном
   споре (`lockedStakes`);
-- при нехватке 3 подходящих арбитров `assignJury` ревертит, а после
-  окна возможен только `cancelDispute`;
+- при нехватке 3 подходящих арбитров `assignJury` ревертит; если
+  `eligibleCount < JURY_SIZE` уже после зрелости seed-блока, `cancelDispute`
+  доступен досрочно (F-6), иначе — после `SEED_WINDOW`;
 - кит может временно заблокировать многих арбитров в параллельных спорах
   (капитал 0.05 ETH за арбитра), сокращая пул;
 - если никто не вызывает `resolveDispute`/`claimReward`, состояние
@@ -339,12 +471,18 @@ breakevenReward                 ≈ 0.1083 ETH (108_333_333_333_333_332 wei)
   `PendingRewardOutstanding`: остаток эскроу нельзя вернуть владельцу,
   пока отложенная награда не погашена через `claimReward`. Это не создаёт
   бэкинг само по себе, но не даёт обойти обязательство деактивацией;
-- деактивация запрещена и при незакрытом споре (`OpenDisputeOutstanding`),
-  а `openDispute` требует активного проекта: иначе спор, разрешённый после
-  возврата эскроу, мог бы отложить новую награду уже неактивному проекту;
+- деактивация запрещена при незакрытом споре (`OpenDisputeOutstanding`);
+  `openDispute` для `APPROVED_PENDING` требует активного проекта, иначе
+  спор, разрешённый после возврата эскроу, мог бы отложить новую награду
+  уже неактивному проекту. Для `REJECTED`-работ спор разрешён в пределах
+  окна даже при деактивации, но сама деактивация запрещена, пока окно
+  спора по отклонённой работе не истекло (`projectLastRejectWindowEnd`,
+  `DisputeWindowOpen`): это закрывает фронтраннинг `openDispute` через
+  `setProjectActive(false)`;
 - деактивация покрыта инвариантом `invariant_DeactivationRespectsPendingReward`
   (handler вызывает `setProjectActive`, проверка по всем проектам:
-  `!active ⇒ pendingRewardByProject == 0`), а не только unit-тестом;
+  `!active ⇒ pendingRewardByProject == 0` **и** `openDisputesByProject == 0`),
+  а не только unit-тестом;
 - если владелец не пополняет резерв, `claimReward` остаётся недоступным;
   контракт не принуждает к пополнению (остаточный риск, см. S-2);
 - пауза/blacklist самого токена блокирует `withdrawToken` (pull), но не
@@ -374,10 +512,13 @@ breakevenReward                 ≈ 0.1083 ETH (108_333_333_333_333_332 wei)
   дополнительный источник отказа, поэтому поддерживается только
   собственный `WorkToken`.
 
-**Mainnet — Gate:** использовать только собственный проверенный токен;
-не подключать произвольные ERC20. Проверка прироста баланса при эскроу
-реализована (`_pullExact`), но `withdrawToken` для fee-on-transfer токенов
-по-прежнему не гарантирует получателю номинал.
+**Mainnet — Gate (R5-5):** `workToken` обязан быть **non-fee-on-transfer** и
+**non-rebasing** (и без blacklist/паузы). `WorkToken` этому соответствует:
+стандартный `ERC20Capped` без комиссий и rebasing. Для mainnet использовать
+только собственный проверенный токен; не подключать произвольные ERC20.
+Проверка прироста баланса при эскроу реализована (`_pullExact`), но
+`withdrawToken` для fee-on-transfer токенов по-прежнему не гарантирует
+получателю номинал, поэтому такие токены запрещены.
 
 ### S-10. Reorg и finality — ACCEPTED (testnet)
 
@@ -398,8 +539,9 @@ runbook и возможность пользователям вывести ср
 
 ### S-12. Остаточный ETH и отсутствие sweep — ACCEPTED (testnet)
 
-`receive()` принимает ETH без учёта; `withdraw` выдаёт только
-`pendingWithdrawals`. Случайно отправленный ETH/токены остаются в
+F-17/A-7: `receive()` удалён, поэтому прямые ETH-переводы ревертят и не
+создают неучтённого остатка; `withdraw` выдаёт только `pendingWithdrawals`.
+Случайно отправленные токены (прямой `transfer`) по-прежнему остаются в
 контракте навсегда. Это осознанно: sweep-функция была бы
 централизационным риском.
 
@@ -428,12 +570,17 @@ Slither `reentrancy-*` по V3/V4 — исторические, см.
 `pendingTokenWithdrawals`), а не по общему балансу. Для ETH добавлен
 running-sum `totalPendingEth`: `+=` в `_credit`, `-=` в `withdraw`.
 Инвариант `invariant_EthSolvency` проверяет
-`address(registry).balance >= totalPendingEth` на 1000 последовательностях
-по 100 вызовов.
+`address(registry).balance >= totalPendingEth + totalLockedStakes + burnedEth`
+на 1000 последовательностях по 100 вызовов. `totalLockedStakes` — ETH,
+заблокированный в активных спорах; `burnedEth` — слэш неявившихся, который
+остаётся на контракте, но никому не причитается (F-9). `totalTokenObligations`
+номинирован в WORK и проверяется отдельно в `invariant_TokenSolvency`
+против `token.balanceOf`; ETH-эквивалента без оракула нет.
 
 **Токен-solvency (п.9).** Для WORK добавлен running-sum
 `totalTokenObligations = Σ project.rewardEscrow + Σ work.escrow +
-Σ pendingTokenWithdrawals`:
+Σ pendingTokenWithdrawals + deferredObligations`, где `deferredObligations`
+(F-3) — Σ `pendingReward` (необеспеченная часть до пополнения эскроу):
 
 | Путь | Изменение |
 |---|---|
@@ -442,18 +589,21 @@ running-sum `totalPendingEth`: `+=` в `_credit`, `-=` в `withdraw`.
 | `_creditToken` (любой перевод в pending) | `+= amount` |
 | `setProjectActive(false)` (эскроу → pending) | `-= refund`, затем `_creditToken` прибавляет снова |
 | `_releaseEscrow` (work.escrow → pending автору/owner) | `-= payout + fee`, затем `_creditToken` прибавляет снова |
-| `resolveDispute`, победа валидатора (work.escrow → pending owner) | `-= amount`, затем `_creditToken` прибавляет снова |
+| `resolveDispute`, победа валидатора (`work.escrow` → `rewardEscrow`) | сумма не меняется (F-4) |
+| `RewardDeferred` (награда отложена) | `totalTokenObligations += amount`, `deferredObligations += amount` |
+| `claimReward` (deferred погашен) | `-= amount` (снятие надбавки), `deferredObligations -= amount` |
 | `withdrawToken` | `-= amount` |
 
 Переходы «эскроу → pending» нейтральны по сумме (снять и прибавить);
 `validateWork`/`_reserveReward` переносят токены между `rewardEscrow` и
 `work.escrow`, сумма не меняется, поэтому там изменений нет. Инварианты:
 
-- `invariant_TokenSolvency`: `token.balanceOf(registry) >=
-  totalTokenObligations` (боевая гарантия);
+- `invariant_TokenSolvency`: `balanceOf + deferredObligations >=
+  totalTokenObligations` (боевая гарантия по обеспеченной части);
 - `invariant_TokenObligationsExact`: в сценариях handler равенство
-  `==` (тестовая проверка точности учёта: stray-токенов и
-  fee-on-transfer в handler нет).
+  `balanceOf + deferredObligations == totalTokenObligations` плюс
+  `deferredObligations == Σ pendingReward` (тестовая проверка точности
+  учёта: stray-токенов и fee-on-transfer в handler нет).
 
 Handler вызывает `withdrawToken` для 7 адресов (включая owner/fee), так
 что проверяются реальные выводы. Мутационная проверка: если убрать
@@ -476,11 +626,34 @@ Handler вызывает `withdrawToken` для 7 адресов (включая
 ETH-часть: депозиты работ и stray ETH смешаны с обязательствами, но это
 не нарушает `balance >= totalPendingEth`.
 
+### S-17. TM-1: повторное продление окна оспаривания — MITIGATED
+
+`cancelDispute` продлевает `workDisputeWindowEnd` не более одного раза на
+`workId` (флаг `windowExtended`). Повторная отмена возвращает депозит, но
+окно не двигает, поэтому бесконечный цикл «отмена → переоткрытие» больше
+не удерживает работу в состоянии спора. F-7 сбрасывает reject-window только
+если оно последнее по проекту, поэтому более поздняя отклонённая работа не
+теряет защиту от деактивации. Продление через
+`resolveDispute` при неразрешённом исходе (неявка/ничья) остаётся
+отдельным liveness-путём и покрывается S-7.
+
 ---
 
 ## 5. Инварианты и тесты
 
-`forge test -vvv`: 72 теста (10 инвариантов считаются одним тестом-сьютом), 0 failed.
+`forge test -vvv`: 100 тестов во всех сьютах, 0 failed. Из них
+`WorkRegistryV6.t.sol` — 55 тестов; инвариант-сьют считается одним тестом,
+внутри него 10 инвариантов, рядом — отдельный fuzz-тест.
+
+F-12…F-17 покрыты unit-тестами: `test_TotalVotesOneRebateCapped` (A-1),
+`test_LeaveJurorBlockedDuringSeedWindow` (A-2), `test_OwnerWinsUnallocated`
+(A-3), `test_MinRewardEnforced` (A-4), `test_BurnedEthAccounting` (A-5),
+`test_ReceiveRemoved` (A-7); обновлены
+`test_NoQuorumRefundsInitiatorAndExtendsWindow`,
+`test_ZeroRevealInitiatorLosesHalf`,
+`test_NoQuorumStakeRebateCappedByWinnerHalf`,
+`test_TieBurnsNonRevealerStake` и
+`test_CancelDisputeEarlyWhenEligibleLow`.
 
 Инварианты (`[invariant] runs = 1000`, `depth = 100`, итого 100 000 вызовов,
 0 reverts, 0 discards):
@@ -488,26 +661,30 @@ ETH-часть: депозиты работ и stray ETH смешаны с об�
 | Инвариант | Что проверяет |
 |---|---|
 | `invariant_LockedStakesAccounting` | `Σ lockedStakes == totalLockedStakes` |
-| `invariant_TotalSupplyCap` | `totalSupply ≤ MAX_TOTAL_SUPPLY` |
+| `invariant_TotalSupplyCap` | `totalSupply ≤ token.MAX_SUPPLY` |
 | `invariant_DisputeTerminal` | просроченный спор не остаётся `OPEN` |
 | `invariant_PendingRewardNotLost` | `pendingReward` не теряется и не платится дважды |
 | `invariant_PendingRewardBacked` | `pendingRewardByProject[pid] == Σ pendingReward работ pid` |
-| `invariant_DeactivationRespectsPendingReward` | `!project.active ⇒ pendingRewardByProject[pid] == 0` |
+| `invariant_DeactivationRespectsPendingReward` | `!project.active ⇒ pendingRewardByProject[pid] == 0` и `openDisputesByProject[pid] == 0` |
 | `invariant_RepGrantedOnce` | approval-rep ровно один раз на работу |
-| `invariant_EthSolvency` | `address(registry).balance ≥ totalPendingEth` |
-| `invariant_TokenSolvency` | `WORK.balanceOf(registry) ≥ totalTokenObligations` |
-| `invariant_TokenObligationsExact` | в handler `balanceOf == totalTokenObligations` (точность учёта) |
+| `invariant_EthSolvency` | `address(registry).balance ≥ totalPendingEth + totalLockedStakes + burnedEth` |
+| `invariant_TokenSolvency` | `balanceOf + deferredObligations ≥ totalTokenObligations` |
+| `invariant_TokenObligationsExact` | `balanceOf + deferredObligations == totalTokenObligations` и `deferredObligations == Σ pendingReward` |
 
-Handler также вызывает `topUpRewardEscrow`, `setProjectActive`, `withdraw` и
-`withdrawToken`; инварианты `invariant_LockedStakesAccounting` и
-`invariant_TotalSupplyCap` остаются зелёными (пополнение эскроу не влияет на
-стейки и не минтит токены, деактивация не создаёт и не гасит обязательства
-сама по себе).
+Handler вызывает: `submitWork`, `validateWork`, `finalizeWork`,
+`cancelPendingWork`, `openDispute`, `cancelDispute`, `assignJury`, `vote`
+(вариативно: 3-0, 2-1, 1-1, один reveal, ноль reveal), `resolveDispute`,
+`claimReward`, `becomeJuror`/`leaveJuror`, `topUpRewardEscrow`,
+`setProjectActive`, `withdraw` (включая owner/fee) и `withdrawToken`.
+Инварианты `invariant_LockedStakesAccounting` и `invariant_TotalSupplyCap`
+остаются зелёными (пополнение эскроу не влияет на стейки и не минтит
+токены, деактивация не создаёт и не гасит обязательства сама по себе).
 
 Fuzz: `testFuzz_ResolveDisputeNeverRevertsOnEscrowShortfall` — 4 режима
-эскроу (полный, пустой, частичный, пустой + пополнение); `resolveDispute`
-не ревертит, стейки разблокируются, награда либо платится, либо
-откладывается и выплачивается после `topUpRewardEscrow`.
+эскроу (полный; пустой; частичный; пустой + пополнение). Необеспеченность
+создаётся расходованием эскроу проекта на другую одобренную работу;
+`resolveDispute` не ревертит, стейки разблокируются, награда либо платится,
+либо откладывается и выплачивается после `topUpRewardEscrow`.
 
 Ограничения тестов: handler ограничен 6 работами / 6 спорами и
 фиксированным набором из 4 арбитров; не моделируются fee-on-transfer,
@@ -527,6 +704,14 @@ Fuzz: `testFuzz_ResolveDisputeNeverRevertsOnEscrowShortfall` — 4 режима
 - Forge lint выдаёт предупреждения (в т.ч. `state mutability can be
   restricted to pure`), они не блокируют сборку; exit code 1 у `forge build`
   связан с линтером, а не с ошибками компиляции.
+- Размер runtime `WorkRegistryV6` (V6.7): **18 302 B**, запас
+  EIP-170 — **6 274 B** (`forge build --sizes`, `optimizer_runs = 200`,
+  `via_ir = true`). Жёсткий минимум 2 048 B и мягкий порог 2 500 B
+  соблюдены.
+- F-11: `via_ir=true` обязателен для деплоя. Legacy (`via_ir=false`) даёт
+  runtime **22 668 B**, запас **1 908 B** < 2 048 B, поэтому legacy-сборка
+  не предназначена для деплоя. `ContractSize.t.sol` падает в legacy
+  ожидаемо; CI использует default profile с `via_ir=true`.
 
 ---
 
@@ -543,9 +728,9 @@ Fuzz: `testFuzz_ResolveDisputeNeverRevertsOnEscrowShortfall` — 4 режима
 5. Опубликовать адреса и исходники (verification).
 6. Поднять keeper: `assignJury`, `resolveDispute`, `claimReward`.
 7. Алерты: `RepGrantQueued`/`RepGranted`, смена owner,
-   `RewardEscrowFunded`/`ToppedUp`/`Refunded`, `RewardDeferred`,
-   `project.rewardEscrow`, `pendingReward`, размер пула жюри, споры без
-   жюри, `balance` vs `totalPendingEth`.
+   `RewardEscrowFunded`/`ToppedUp`/`Refunded`/`Returned`, `RewardDeferred`,
+   `WorkCancelled`, `project.rewardEscrow`, `pendingReward`, размер пула
+   жюри, споры без жюри, `balance` vs `totalPendingEth`, `projectLastRejectWindowEnd`.
 8. Явно предупредить пользователей: токен/testnet без стоимости.
 9. Для каждого проекта: владелец делает `approve` и вносит `reward` в
    эскроу; при нескольких работах — заранее пополняет резерв.
@@ -567,8 +752,9 @@ Mainnet-деплой **запрещён**, пока не выполнены вс
    владельцем проекта, реестр не минтит. Остаётся утвердить anti-spam для
    проектов/работ, минимальный `reward`, политику пополнения эскроу и
    стейкинг/кворум валидаторов.
-5. **Экономика.** Пересмотр `breakevenReward ≈ 0.1083 ETH`, `JUROR_STAKE`,
-   размера жюри, депозита и cap; решение по апелляциям.
+5. **Экономика.** Пересмотр порога выгодности подкупа (вычисляется из
+   `disputeEconomics` для конкретного `reward`), `JUROR_STAKE`, размера
+   жюри, депозита и cap; решение по апелляциям.
 6. **Liveness.** Keeper с SLA, алерты, увеличенное окно seed под целевую
    сеть, runbook на «спор без жюри».
 7. **Мониторинг и инциденты.** Дашборды, on-call, процедура паузы
@@ -603,6 +789,118 @@ Safe harbor: исследование в рамках testnet и без вред
 
 ## 10. Changelog
 
+- **2026-11-27 — V6.7: A-2/#4, A-6, #7, A-4 (остаточные дефекты).**
+  A-2/#4: `leaveJuror` заблокирован на весь `SEED_WINDOW` после
+  `lastSeedBlock` (было `SEED_DELAY + 1`), закрывая grinding состава жюри
+  после раскрытия blockhash. A-6: из `claimReward` убрана проверка
+  `openDisputesByProject > 0` — эскроу открытого спора изолирован в
+  `w.escrow`, блокировка создавала DoS для легитимных выплат. #7:
+  `disputeEconomics` больше не возвращает `breakevenReward` (константа
+  `MIN_DISPUTE_DEPOSIT` вводила в заблуждение); остаются
+  `deposit`/`jurorPool`/`jurorPayout`. A-4: `registerProject` требует
+  `depositAmount >= MIN_DEPOSIT = 0.0001 ETH`, закрывая REP-фарм при
+  `depositAmount = 0`. Тесты: 102/102, инварианты 1000×100, 0 reverts,
+  0 discards; мутации по A-2/A-6/A-4 ловятся. Runtime 18 302 B, margin
+  6 274 B.
+- **2026-11-22 — V6.6: F-18 (R5-4).**
+  F-18 (R5-4, Low): в `resolveDispute` ветка `!authorWins` на `REJECTED` —
+  `_credit(winner, winnerHalf)` вместо `_credit(p.owner, winnerHalf)`;
+  экономический победитель (`w.validatorOf`) получает `winnerHalf`,
+  симметрично F-14 (unallocated и слэш уже шли `winner`). R5-1/R5-2
+  (S-2/S-1), R5-3 (F-13) и R5-5 (S-9) не фиксируются: зафиксированы в
+  SECURITY.md как гейты/trade-off mainnet, V7. Новый тест
+  `test_RejectedValidatorWinsGetsWinnerHalf`; 101/101 тестов, инварианты
+  1000×100, 0 reverts, 0 discards; runtime 18 286 B, margin 6 290 B.
+- **2026-11-22 — V6.5: F-12…F-17 (аудит A-1…A-7).**
+  F-12 (A-1): при `totalVotes == 1` инициатор получает `unallocated` +
+  слэш неявившихся не более `winnerHalf` — симметрично `totalVotes == 0`
+  (убрано двойное `winnerHalf + unallocated`). F-13 (A-2): `leaveJuror`
+  ревертит в коротком окне `SEED_DELAY + 1` блок, пока есть открытый спор
+  (`lastSeedBlock`, `openDisputeCount`). F-14 (A-3): `winner` передаётся в
+  `_settleJury`; на `APPROVED_PENDING` при победе валидатора `unallocated`
+  и слэш идут владельцу проекта. F-15 (A-4): `MIN_REWARD = 1 ether`,
+  `ValidationMode` удалён. F-16 (A-5): `burnedEth += winnerHalf` при
+  недоборе, `+= unallocated` при ничьей 1-1. F-17 (A-7): удалён `receive()`.
+  100/100 тестов, инварианты 1000×100, 0 reverts, 0 discards; runtime
+  18 300 B, margin 6 276 B.
+- **2026-11-22 — V6.5: F-11 (Info) — deploy только через via_ir=true.**
+  Legacy `via_ir=false`: runtime 22 668 B, margin 1 908 B < 2 048 B, сборка
+  не предназначена для деплоя. `ContractSize.t.sol` падает в legacy
+  ожидаемо; CI проверяет `via_ir=true` и использует default profile.
+- **2026-11-22 — V6.4: F-10 (N-3) — claimReward и открытые споры.**
+  `claimReward` ревертит `OpenDisputeOutstanding`, пока по проекту есть
+  открытый спор, чтобы не расходовать `rewardEscrow`, зарезервированный под
+  другую работу. 94/94 тестов, инварианты 1000×100, 0 reverts, 0 discards;
+  runtime 18 076 B, margin 6 500 B.
+- **2026-11-22 — V6.3: F-9 (N-2) — слэш неявившихся арбитров.**
+  `burnedEth`: при `totalVotes < 2` инициатор получает слэш совокупно не
+  более `winnerHalf`, остаток сжигается; при ничьей 1-1 слэш сжигается.
+  `winnerHalf` передан в `_settleJury`. ETH-solvency: `balance >=
+  totalPendingEth + totalLockedStakes + burnedEth`; токен-обязательства
+  проверяются отдельно. 93/93 тестов, инварианты 1000×100, 0 reverts,
+  0 discards; runtime 18 059 B, margin 6 517 B.
+- **2026-11-22 — V6.2: фиксы F-6/F-7/F-8.**
+  F-6 (TM-3): `cancelDispute` разрешён сразу после зрелости seed-блока,
+  если `eligibleCount < JURY_SIZE`, без ожидания `SEED_WINDOW`.
+  F-7 (TM-4): терминальное решение по `REJECTED`-работе обнуляет
+  `projectLastRejectWindowEnd`, если это последнее окно проекта; более
+  поздняя отклонённая работа сохраняет защиту от деактивации. F-8 (TM-1): флаг `windowExtended` —
+  окно продлевается один раз, повторный cancel возвращает депозит.
+  `via_ir = true`: runtime 17 824 B, margin 6 752 B; 91/91 тестов,
+  инварианты 1000×100, 0 reverts, 0 discards.
+- **2026-11-22 — V6.1: 5 экономических фиксов (E-1…E-6).**
+  F-1 (E-1): при `totalVotes == 0` инициатору возвращается только `unallocated`,
+  `winnerHalf` сжигается — спор больше не бесплатен.
+  F-2 (E-2): `unallocated` и слэши стейков идут победившей стороне, при
+  неразрешённом исходе сжигаются; `owner` их не получает.
+  F-3 (E-4): `deferredObligations` учитывает `pendingReward` в
+  `totalTokenObligations`; инварианты solvency переведены на
+  `balanceOf + deferredObligations`. F-4 (E-5): удалена недостижимая
+  `!p.active`-ветка возврата escrow. F-5 (E-6): удалён неиспользуемый
+  `MAX_TOTAL_SUPPLY`, `invariant_TotalSupplyCap` → `token.MAX_SUPPLY`.
+  E-3: в S-3 зафиксировано допущение `1 WORK == 1 ETH` и требование оракула.
+  Тесты: 88 passed / 0 failed; инварианты 1000×100, 0 reverts, 0 discards.
+  Runtime `WorkRegistryV6`: 21 951 B (margin 2 625 B).
+- **2026-11-22 — аудит: 9 исправлений (High/Medium/Low).** Закрыты находки
+  N-1…N-10 предыдущего аудита:
+  1. `cancelPendingWork` + `PENDING_WORK_TIMEOUT = 7 days`: автор возвращает
+     ETH-депозит зависшей `PENDING`-работы (при деактивации проекта или по
+     таймауту); работа переходит в неспоримый `CANCELLED`, событие
+     `WorkCancelled`. Закрывает блокировку депозита (N-3).
+  2. Исправлен инвертированный слэшинг валидатора в `resolveDispute`:
+     правый валидатор не слэшится, ошибочный — слэшится; на `REJECTED`-победе
+     автора валидатор не получает `+1 rep` (флаг `grantValidatorRep`).
+     Обновлён `test_RepGrantedOnceAcrossCancelAndReopen` (N-7).
+  3. При `RESOLVED_VALIDATOR` escrow больше не уходит протоколу: возвращается
+     в `project.rewardEscrow` (активный проект) или владельцу проекта через
+     `_creditToken`; событие `RewardEscrowReturned` вместо `TreasuryPaid` (N-9).
+  4. Anti post-seed grinding: `addValidator`/`removeValidator` запрещены при
+     `openDisputesByProject > 0`; `jurorJoinedBlock` — в `assignJury` участвуют
+     только арбитры, вступившие до `seedBlock - SEED_DELAY`. В S-1 отмечен
+     атомарный выбор при переходе на VRF (N-1, N-4).
+  5. `setProjectActive(true)` требует `rewardEscrow ≥ reward`; окно спора по
+     `REJECTED`-работе фиксируется в `workDisputeWindowEnd` и
+     `projectLastRejectWindowEnd`; деактивация запрещена, пока окно открыто,
+     а `openDispute` по `REJECTED` разрешён в окне даже при деактивации (N-5, N-6).
+  6. `validateWork` требует актуальную `rep ≥ VALIDATOR_REP`; `assignJury`
+     фильтрует `rep ≥ MIN_JURY_REP`; approval-rep перенесён на
+     `finalizeWork`/разрешение спора (N-7).
+  7. Жюри: награда делится только между раскрывшими за большинство;
+     меньшинство награду не получает, стейк не слэшится; `disputeEconomics()`
+     возвращает `deposit`/`jurorPool`/`jurorPayout` без вводящей в
+     заблуждение константы `breakevenReward` (V6.7 / #7); допущение
+     `1 WORK == 1 ETH` остаётся. S-3 обновлён.
+  8. `resolveDispute` без кворума (`totalVotes < 2`): возврат инициатору
+     `winnerHalf + unallocated`, восстановление `d.priorStatus`, продление
+     `workDisputeWindowEnd`, без `disputeResolved`; `cancelDispute` продлевает
+     окно (N-8, N-9).
+  9. Из `setUp()` обоих тестов убран `grantRole(MINTER_ROLE)`; добавлены
+     unit-тесты на #1–#8; handler: `finalizeWork`, `cancelPendingWork`,
+     `withdraw` для owner, вариативное голосование (3-0, 2-1, 1-1, 1 reveal,
+     0 reveal); `invariant_DeactivationRespectsPendingReward` дополнительно
+     проверяет `openDisputesByProject == 0`. Проверка: `forge test -vvv` —
+     84 теста, 0 failed; инварианты 1000×100, 0 reverts, 0 discards.
+     Runtime `WorkRegistryV6`: 22 021 B (margin 2 555 B).
 - **2026-11-21 — fee-on-transfer: эскроу по фактическому приросту.**
   `registerProject` и `topUpRewardEscrow` считают `received` как прирост
   `balanceOf(registry)` и ревертят `TokenTransferShortfall(received, expected)`
@@ -647,3 +945,34 @@ Safe harbor: исследование в рамках testnet и без вред
 - **2026-11-20 — V7 testnet.** Добавлены инварианты (1000 runs), fuzz
   сбоя минта, `totalLockedStakes`, `repGrantCount`, `disputeState`.
   Зафиксированы риски S-1…S-16 и mainnet-гейты.
+## Аудит WorkToken (ERC-20)
+
+**Контракт:** WorkToken (WORK) — `0xBdeFd0f957d2530E4ba733E1cAB0183a44d748de` (Sepolia)
+**Стандарт:** OpenZeppelin v5.x, Solidity `0.8.24` (фиксированная версия)
+**Область аудита:** только `WorkToken.sol`. Интерфейс `IWorkToken.sol`, контракт вестинга и минтер-контракты в аудит не входили.
+
+**Итог:** Critical / High — **0**. Medium — 2, Low — 2, Informational — 2.
+
+### Находки и статус
+
+| ID | Уровень | Суть | Статус в WorkRegistry |
+|---|---|---|---|
+| **M-1** | Medium | `ERC20Capped` + `burn`: сожжённые токены можно переминтить, `MAX_SUPPLY` не является жёстким лимитом кумулятивной эмиссии | **Принято как известное ограничение токеномики.** `MAX_SUPPLY` (100 000 000 WORK) — лимит *текущего предложения в обращении*, а не кумулятивной эмиссии за всё время. Задокументировано в README. Жёсткий лимит эмиссии (`totalMinted`) — бэклог V7. |
+| **M-2** | Medium | Деплоер получает `DEFAULT_ADMIN_ROLE` + `MINTER_ROLE`; нет двухэтапной передачи прав, риск `renounceRole` | **Митигировано организационно:** `DEFAULT_ADMIN_ROLE` передаётся на мультисиг, `MINTER_ROLE` у деплоера отзывается после выдачи роли V6.6 (шаг A.4). В коде — `AccessControlDefaultAdminRules` + timelock в V7. |
+| **L-1** | Low | Роли привязаны к `msg.sender` в конструкторе (проблема при деплое через фабрику/CREATE2) | **Не применимо** к уже задеплоенному токену (деплой прямым EOA). В V7 — `address initialAdmin` параметром конструктора. |
+| **L-2** | Low | Нет `burnFrom` (кастомный `burn` вместо `ERC20Burnable`) | **Осознанно / не применимо.** В V6.6 `REP` сжигается внутри реестра (`rep -= r/2`), сжигание WORK через сторонние контракты не планируется. При появлении такого сценария — `ERC20Burnable` в V7. |
+| **I-1** | Info | Строковая ошибка вместо custom error (`"zero vesting"`) | Косметика. В V7 — custom errors в едином стиле OZ v5. |
+| **I-2** | Info | Нет `ERC20Permit` (EIP-2612) | UX-улучшение (один `permit` вместо `approve` + действие). Бэклог V7, полезно для фронта `index-v6.html`. |
+
+### Что сделано хорошо (по отчёту аудитора)
+
+- Фиксированная версия компилятора `pragma solidity 0.8.24` — исключены сюрпризы сборки, встроена защита от переполнений.
+- Корректная C3-линеаризация: `ERC20, ERC20Capped`, `super._update(...)` корректно вызывает проверку капа.
+- Проверка нулевого адреса `founderVesting != address(0)` в конструкторе; `to != address(0)` в `mint()` — внутри `ERC20._mint` (OZ v5).
+- `FOUNDER_ALLOCATION` (10M) < `MAX_SUPPLY` (100M) — конструктор не упадёт с `ERC20ExceededCap`.
+
+### Чек-лист перед деплоем (из отчёта)
+
+- [ ] Совместимость `IWorkToken.sol` с `WorkToken` (типы возвращаемых значений, `supportsInterface` из `AccessControl`).
+- [ ] `founderVesting` указывает на проверенный контракт вестинга, способный распоряжаться WORK (не заблокирует навсегда).
+- [ ] В скрипте деплоя: передача `DEFAULT_ADMIN_ROLE` на мультисиг + отзыв `MINTER_ROLE` у деплоера.

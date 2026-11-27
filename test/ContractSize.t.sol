@@ -11,6 +11,10 @@ import {WorkRegistryV6} from "../src/WorkRegistryV6.sol";
 ///      - мягкий порог 2 500 байт: если запас опускается ниже, тест падает
 ///        и сигнализирует, что пора выносить логику в библиотеку.
 ///        Вынос делаем только по этому сигналу, а не заранее.
+///
+///      F-11: деплой допускается только с via_ir=true (default profile).
+///      В legacy (via_ir=false) runtime ~22 668 B, margin ~1 908 B, поэтому
+///      оба теста падают ожидаемо; CI использует default profile.
 contract ContractSizeTest is Test {
     /// @dev Лимит EIP-170 на runtime-байткод контракта.
     uint256 internal constant EIP170_LIMIT = 24_576;

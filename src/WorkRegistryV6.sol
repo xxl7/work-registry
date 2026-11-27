@@ -9,40 +9,27 @@ import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 
 /// @title WorkRegistryV6
 /// @notice Реестр работ, репутации и споров с commit-reveal жюри.
-/// @dev Все ETH- и ERC20-выплаты выполняются по pull-схеме
-///      (pendingWithdrawals / pendingTokenWithdrawals), чтобы сбой перевода
-///      не блокировал разрешение спора и не запирал стейки арбитров.
-///      Награды работ финансируются эскроу владельца проекта в WORK,
-///      а не минтом: approve списывает reward из project.rewardEscrow.
+/// @dev Все ETH- и ERC20-выплаты — pull. Награды финансируются эскроу
+///      владельца проекта в WORK, минта нет.
 contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
-    // =====================================================================
-    // КОНСТАНТЫ
-    // =====================================================================
     uint256 public constant VALIDATOR_REP    = 100;
     uint256 public constant MIN_JURY_REP     = 50;
     uint256 public constant JURY_SIZE        = 3;
-    /// @dev Жёсткий предел пула: гарантирует, что выбор жюри и удаление
-    ///      арбитра не выйдут за лимит газа блока.
     uint256 public constant MAX_JURORS       = 200;
 
     uint256 public constant DISPUTE_WINDOW   = 24 hours;
+    /// @dev F-15/A-4: минимальная награда проекта (анти-спам мелких проектов).
+    uint256 public constant MIN_REWARD       = 1 ether;
+    /// @dev A-4: минимальный ETH-депозит за работу. Ноль позволял бесплатно
+    ///      фармить approval-rep (+30 за работу) через `depositAmount = 0`.
+    uint256 public constant MIN_DEPOSIT      = 0.0001 ether;
     uint256 public constant MAX_REWARD       = 1000 ether;
     uint16  public constant MAX_FEE_BPS      = 200;
-    /// @dev Депозит спора = 0.5% от награды проекта (в пределах min/max).
-    ///      Решение A: потолок поднят с 1 ETH до 5 ETH, чтобы cap не ломал
-    ///      пропорцию во всём разрешённом диапазоне наград. 0.5% от
-    ///      MAX_REWARD (1000 ETH) = 5 ETH, то есть внутри лимита
-    ///      registerProject() соотношение всегда 1:200, а cap срабатывает
-    ///      только на границе (reward == MAX_REWARD). Прежний cap 1 ETH
-    ///      включался уже при reward > 200 ETH и превращал 0.5% в 0.1%
-    ///      на верхнем конце — депозит переставал масштабироваться с
-    ///      величиной спора.
     uint256 public constant DISPUTE_DEPOSIT_BPS = 50;
     uint256 public constant MIN_DISPUTE_DEPOSIT = 0.01 ether;
     uint256 public constant MAX_DISPUTE_DEPOSIT = 5 ether;
-    /// @dev Таймлок на выдачу репутации: owner не может выдать rep мгновенно.
     uint256 public constant REP_GRANT_DELAY  = 2 days;
     uint256 public constant REP_AUTHOR_OK    = 30;
     uint256 public constant REP_VALIDATOR_OK = 1;
@@ -50,27 +37,17 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     uint256 public constant JUROR_STAKE      = 0.05 ether;
     uint256 public constant COMMIT_WINDOW    = 2 days;
     uint256 public constant REVEAL_WINDOW    = 1 days;
-    /// @dev Доля депозита спора, идущая в пул наград жюри (50%).
     uint256 public constant JUROR_REWARD_BPS = 5000;
-    /// @dev Доля депозита спора, возвращаемая победившей стороне (50%).
     uint256 public constant WINNER_SHARE_BPS = 5000;
 
-    /// @dev Задержка в блоках до блока-источника случайности (blockhash).
     uint256 public constant SEED_DELAY  = 5;
-    /// @dev Окно в блоках, в течение которого blockhash ещё доступен
-    ///      (EVM хранит хэши только последних 256 блоков).
     uint256 public constant SEED_WINDOW = 240;
 
-    uint256 public constant MAX_TOTAL_SUPPLY = 100_000_000 ether;
+    /// @dev Сколько PENDING-работа может висеть без валидации, прежде чем
+    ///      автор сможет вернуть депозит через cancelPendingWork.
+    uint256 public constant PENDING_WORK_TIMEOUT = 7 days;
 
     IERC20 public immutable workToken;
-
-    // =====================================================================
-    // ПРОЕКТЫ
-    // =====================================================================
-    /// @dev mode и difficulty сохранены как метаданные для совместимости ABI
-    ///      и UI. На логику контракта они не влияют (валидация делегированная).
-    enum ValidationMode { SELF, DELEGATED }
 
     struct Project {
         address owner;
@@ -78,21 +55,14 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         uint256 depositAmount;
         uint16  feeBps;
         bool    active;
-        ValidationMode mode;
-        /// @dev Неизрасходованный эскроу наград в WORK (за вычетом
-        ///      уже выданных/зарезервированных под работы).
+        /// @dev Неизрасходованный эскроу наград в WORK.
         uint256 rewardEscrow;
-        /// @dev Проект создан в escrow-режиме (все проекты после V7).
-        bool    escrowed;
     }
 
     uint256 public projectCount;
     mapping(uint256 => Project) public projects;
 
-    // =====================================================================
-    // РАБОТЫ
-    // =====================================================================
-    enum WorkStatusV6 { NONE, PENDING, APPROVED_PENDING, APPROVED, REJECTED, DISPUTED }
+    enum WorkStatusV6 { NONE, PENDING, APPROVED_PENDING, APPROVED, REJECTED, DISPUTED, CANCELLED }
 
     struct Work {
         uint256 projectId;
@@ -108,17 +78,19 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     uint256 public workCount;
     mapping(uint256 => Work) public works;
     mapping(uint256 => uint256) public workDisputeWindowEnd;
+    /// @dev Окно оспаривания уже продлевалось после отмены спора.
+    ///      Повторный cancelDispute не продлевает окно ещё раз (F-8).
+    mapping(uint256 => bool) internal windowExtended;
+    /// @dev Момент submitWork: отсчёт PENDING_WORK_TIMEOUT.
+    mapping(uint256 => uint256) public workSubmittedAt;
+    /// @dev Последний момент, до которого ещё можно оспорить отклонённую
+    ///      работу проекта. Пока он в будущем, проект нельзя деактивировать:
+    ///      иначе владелец заблокировал бы право автора на спор.
+    mapping(uint256 => uint256) public projectLastRejectWindowEnd;
 
-    // =====================================================================
-    // РЕПУТАЦИЯ
-    // =====================================================================
     mapping(address => uint256) public rep;
     mapping(uint256 => mapping(address => bool)) public isValidator;
-    /// @dev Репутация за одобрение работы начислена ровно один раз.
     mapping(uint256 => bool) public repGranted;
-    /// @dev Сколько раз для работы фактически начислялся approval-rep.
-    ///      Только для наблюдаемости/инварианта: в логике не участвует,
-    ///      всегда 0 или 1.
     mapping(uint256 => uint8) public repGrantCount;
 
     struct RepGrant {
@@ -127,16 +99,14 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     }
     mapping(address => RepGrant) public pendingRepGrants;
 
-    // =====================================================================
-    // ПУЛ АРБИТРОВ
-    // =====================================================================
     address[] public activeJurors;
     mapping(address => bool) public isJuror;
     mapping(address => uint256) public jurorStake;
+    /// @dev Блок вступления в пул. В assignJury учитываются только арбитры,
+    ///      вступившие до открытия спора: нельзя после seed-блока добавлять
+    ///      sybil-арбитров, чтобы перебирать состав жюри.
+    mapping(address => uint256) public jurorJoinedBlock;
 
-    // =====================================================================
-    // СПОРЫ
-    // =====================================================================
     enum DisputeStatus { NONE, OPEN, RESOLVED_AUTHOR, RESOLVED_VALIDATOR, CANCELLED }
 
     struct Dispute {
@@ -149,83 +119,54 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         DisputeStatus status;
         uint256 votesForAuthor;
         uint256 votesForValidator;
-        /// @dev Блок, хэш которого используется как источник случайности.
         uint256 seedBlock;
-        /// @dev Жюри выбрано и стейки зарезервированы; голосование открыто.
         bool juryAssigned;
-        /// @dev Статус работы на момент открытия спора (для CANCELLED).
         WorkStatusV6 priorStatus;
-        /// @dev Фактический депозит спора (масштабируется от награды).
         uint256 deposit;
         address[JURY_SIZE] jury;
         mapping(address => bytes32) commits;
         mapping(address => bool) revealed;
+        /// @dev За кого раскрыл голос арбитр (для выплаты только большинству).
+        mapping(address => bool) revealedAuthor;
     }
 
     uint256 public disputeCount;
     mapping(uint256 => Dispute) public disputes;
 
-    // =====================================================================
-    // БЕЗОПАСНОСТЬ И УЧЁТ СРЕДСТВ
-    // =====================================================================
     mapping(address => uint256) public pendingWithdrawals;
     mapping(address => uint256) public pendingTokenWithdrawals;
 
-    /// @dev Стейк, зарезервированный под конкретный активный спор.
-    ///      Один арбитр может участвовать только в одном споре одновременно.
     mapping(address => uint256) public lockedStakes;
-    /// @dev Сумма всех lockedStakes. Держится равной сумме по арбитрам;
-    ///      проверяется инвариантом invariant_LockedStakesAccounting.
     uint256 public totalLockedStakes;
 
     mapping(uint256 => bool) public disputeResolved;
-    /// @dev Награда по работе выплачена (ровно один раз).
     mapping(uint256 => bool) public rewardPaid;
-    /// @dev Отложенная награда: эскроу проекта не хватило при разрешении
-    ///      спора. Забирается через claimReward() после topUpRewardEscrow.
     mapping(uint256 => uint256) public pendingReward;
-    /// @dev Сумма pendingReward по всем работам проекта. Растёт, когда
-    ///      награда откладывается, и уменьшается в claimReward. Пока
-    ///      значение > 0, проект нельзя деактивировать: иначе остаток
-    ///      эскроу вернулся бы владельцу, а обязательство перед автором
-    ///      осталось бы без выделенного бэкинга. Проверяется инвариантом
-    ///      invariant_PendingRewardBacked.
     mapping(uint256 => uint256) public pendingRewardByProject;
-    /// @dev Число незакрытых споров по проекту. Деактивация запрещена,
-    ///      пока оно > 0: разрешение спора после деактивации могло бы
-    ///      отложить награду проекту, который уже не имеет эскроу.
-    ///      Проверяется инвариантом invariant_DeactivationRespectsPendingReward.
     mapping(uint256 => uint256) public openDisputesByProject;
+    /// @dev A-2/#4: последний seed-блок среди ОТКРЫТЫХ споров. Пока
+    ///      openDisputeCount > 0 и block.number <= lastSeedBlock + SEED_WINDOW,
+    ///      арбитр не может покинуть пул: assignJury доступен весь SEED_WINDOW,
+    ///      поэтому короткое окно SEED_DELAY + 1 не защищало от grinding.
+    uint256 public lastSeedBlock;
+    /// @dev A-2/#4: суммарное число открытых споров по всем проектам, чтобы
+    ///      leaveJuror мог проверить окно за O(1).
+    uint256 public openDisputeCount;
 
-    /// @dev Историческая метрика минта наград. При эскроу-модели награды
-    ///      не минтится, поэтому остаётся 0; MAX_TOTAL_SUPPLY сохранён как
-    ///      публичный предел предложения токена.
-    uint256 public totalMinted;
-
-    /// @dev Сумма всех ETH-обязательств перед пользователями.
-    ///      Растёт в _credit, уменьшается в withdraw; проверяется
-    ///      инвариантом invariant_EthSolvency.
     uint256 public totalPendingEth;
-
-    /// @dev Сумма всех WORK-обязательств перед пользователями:
-    ///      project.rewardEscrow + work.escrow + pendingTokenWithdrawals.
-    ///      Растёт при внешнем пополнении эскроу (registerProject,
-    ///      topUpRewardEscrow) и в _creditToken; уменьшается при
-    ///      withdrawToken и при переводе эскроу в pendingTokenWithdrawals
-    ///      (там _creditToken снова прибавит сумму, поэтому источник
-    ///      вычитается отдельно). Проверяется invariant_TokenSolvency.
-    ///
-    ///      Оговорка: running-sum считает номинальные суммы. При
-    ///      fee-on-transfer/rebasing токене фактический баланс может быть
-    ///      меньше (S-9); stray-токены, наоборот, увеличивают баланс, не
-    ///      создавая обязательств. Инвариант проверяет только
-    ///      balance >= obligations.
+    /// @dev ETH, выведенный из оборота: слэш неявившихся арбитров,
+    ///      который не был возвращён инициатору. Остаётся на контракте,
+    ///      но не может быть выведен (F-9).
+    uint256 public burnedEth;
     uint256 public totalTokenObligations;
+    /// @dev Незабикованная часть обязательств (Σ pendingReward): входит в
+    ///      totalTokenObligations, но не обеспечена эскроу до пополнения.
+    uint256 public deferredObligations;
 
     // =====================================================================
     // СОБЫТИЯ
     // =====================================================================
-    event ProjectRegistered(uint256 indexed projectId, address indexed owner, uint256 reward, uint16 feeBps, ValidationMode mode);
+    event ProjectRegistered(uint256 indexed projectId, address indexed owner, uint256 reward, uint16 feeBps);
     event ProjectActiveSet(uint256 indexed projectId, bool active);
     event ValidatorAdded(uint256 indexed projectId, address indexed validator);
     event ValidatorRemoved(uint256 indexed projectId, address indexed validator);
@@ -235,17 +176,18 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     event WorkSubmitted(uint256 indexed workId, uint256 indexed projectId, address indexed author, uint256 deposit);
     event WorkApprovedPending(uint256 indexed workId, address indexed validator, uint256 disputeWindowEnd, uint256 escrow);
     event WorkRejected(uint256 indexed workId, address indexed validator);
+    event WorkCancelled(uint256 indexed workId, address indexed author, uint256 refund);
     event WorkFinalized(uint256 indexed workId, address indexed author, uint256 payout, uint256 fee);
     event RewardDeferred(uint256 indexed workId, address indexed author, uint256 amount);
     event RewardEscrowFunded(uint256 indexed projectId, uint256 amount);
     event RewardEscrowToppedUp(uint256 indexed projectId, uint256 amount);
     event RewardEscrowRefunded(uint256 indexed projectId, uint256 amount);
+    event RewardEscrowReturned(uint256 indexed workId, uint256 amount);
     event DisputeOpened(uint256 indexed disputeId, uint256 indexed workId, address indexed initiator, string reasonURI);
     event JuryAssigned(uint256 indexed disputeId, address juror1, address juror2, address juror3);
     event DisputeCancelled(uint256 indexed disputeId, uint256 refund);
     event DisputeResolved(uint256 indexed disputeId, DisputeStatus status, uint256 votesForAuthor, uint256 votesForValidator);
     event RepSlashed(address indexed user, uint256 amount);
-    event TreasuryPaid(uint256 indexed workId, uint256 amount);
     event JurorJoined(address indexed juror, uint256 stake);
     event JurorLeft(address indexed juror);
     event VoteCommitted(uint256 indexed disputeId, address indexed juror);
@@ -292,18 +234,10 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     error JuryAlreadyAssigned();
     error JuryNotAssigned();
     error TimelockNotReady();
-    /// @dev У пользователя уже есть активная (не исполненная и не
-    ///      отменённая) заявка на rep: перезапись запрещена.
     error PendingRepGrantExists();
-    /// @dev Эскроу проекта меньше награды: проект не пополнил резерв.
     error InsufficientRewardEscrow();
-    /// @dev У проекта есть отложенные награды (pendingReward): деактивация
-    ///      запрещена, пока автор не забрал их через claimReward.
     error PendingRewardOutstanding();
-    /// @dev У проекта есть незакрытый спор: деактивация запрещена, пока
-    ///      спор не разрешён или не отменён.
     error OpenDisputeOutstanding();
-    /// @dev Фактически получено меньше, чем отправлено (fee-on-transfer).
     error TokenTransferShortfall(uint256 received, uint256 expected);
 
     constructor(address _workToken, address _owner) Ownable(_owner) {
@@ -314,25 +248,17 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     // =====================================================================
     // ПРОЕКТЫ
     // =====================================================================
-    /// @notice Регистрирует проект и резервирует награду в WORK.
-    /// @dev Награда не минтится при approve, а списывается из эскроу
-    ///      проекта. Поэтому владелец проекта обязан заранее дать approve
-    ///      реестру и иметь `reward` на балансе: safeTransferFrom выполняется
-    ///      здесь, при регистрации, а в эскроу зачисляется фактический
-    ///      прирост баланса (защита от fee-on-transfer).
-    function registerProject(uint256 reward, uint256 depositAmount, uint16 feeBps, ValidationMode mode)
+    function registerProject(uint256 reward, uint256 depositAmount, uint16 feeBps)
         external
         nonReentrant
         returns (uint256 projectId)
     {
         if (feeBps > MAX_FEE_BPS) revert FeeTooHigh();
         if (reward > MAX_REWARD) revert RewardTooHigh();
-        if (reward == 0) revert RewardTooLow();
+        if (reward < MIN_REWARD) revert RewardTooLow();
+        // A-4: нулевой депозит за работу открывал бесплатный REP-фарм.
+        if (depositAmount < MIN_DEPOSIT) revert WrongDeposit();
 
-        // Эскроу награды: без предварительного approve вызов ревертится
-        // внутри SafeERC20/токена (ERC20InsufficientAllowance). Зачисляем
-        // фактический прирост баланса, а не номинал: fee-on-transfer токен
-        // иначе создал бы обязательства без бэкинга.
         uint256 received = _pullExact(msg.sender, reward);
 
         projectId = projectCount++;
@@ -342,20 +268,13 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
             depositAmount: depositAmount,
             feeBps: feeBps,
             active: true,
-            mode: mode,
-            rewardEscrow: received,
-            escrowed: true
+            rewardEscrow: received
         });
         totalTokenObligations += received;
         emit RewardEscrowFunded(projectId, received);
-        emit ProjectRegistered(projectId, msg.sender, reward, feeBps, mode);
+        emit ProjectRegistered(projectId, msg.sender, reward, feeBps);
     }
 
-    /// @notice Пополнение эскроу наград проекта.
-    /// @dev Без таймлока: только владелец проекта, только pull из его
-    ///      кошелька (safeTransferFrom). Пополнение нужно, когда несколько
-    ///      работ проекта претендуют на награду или когда эскроу был
-    ///      исчерпан раньше, чем закрылась отложенная выплата.
     function topUpRewardEscrow(uint256 projectId, uint256 amount) external nonReentrant {
         if (projects[projectId].owner != msg.sender) revert NotProjectOwner();
         if (amount == 0) revert InvalidStatus();
@@ -367,30 +286,26 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         emit RewardEscrowToppedUp(projectId, received);
     }
 
-    /// @notice Включение/выключение проекта.
-    /// @dev При деактивации остаток эскроу возвращается владельцу проекта
-    ///      через pendingTokenWithdrawals (pull), а не прямым transfer.
-    ///      Уже зарезервированные под работы награды (work.escrow) не
-    ///      затрагиваются: они списаны из rewardEscrow при approve.
     function setProjectActive(uint256 projectId, bool active) external nonReentrant {
         Project storage p = projects[projectId];
         if (p.owner != msg.sender) revert NotProjectOwner();
 
-        // Деактивация запрещена, пока у проекта есть отложенные награды:
-        // возврат эскроу владельцу оставил бы обязательство перед автором
-        // без бэкинга. Включение (active == true) не блокируется.
-        if (!active && pendingRewardByProject[projectId] > 0) revert PendingRewardOutstanding();
-        // Незакрытый спор тоже блокирует деактивацию: его разрешение
-        // после возврата эскроу могло бы отложить новую награду.
-        if (!active && openDisputesByProject[projectId] > 0) revert OpenDisputeOutstanding();
+        if (active) {
+            // Нельзя включить проект без резерва хотя бы на одну награду.
+            if (!p.active && p.rewardEscrow < p.reward) revert InsufficientRewardEscrow();
+        } else {
+            if (pendingRewardByProject[projectId] > 0) revert PendingRewardOutstanding();
+            if (openDisputesByProject[projectId] > 0) revert OpenDisputeOutstanding();
+            // Не даём деактивацией обогнать openDispute по отклонённой работе.
+            if (block.timestamp <= projectLastRejectWindowEnd[projectId]) revert DisputeWindowOpen();
+        }
 
         p.active = active;
+        if (!active) projectLastRejectWindowEnd[projectId] = 0;
 
         if (!active && p.rewardEscrow > 0) {
             uint256 refund = p.rewardEscrow;
             p.rewardEscrow = 0;
-            // Эскроу уже входил в обязательства; переносим его в
-            // pendingTokenWithdrawals без двойного учёта.
             totalTokenObligations -= refund;
             _creditToken(p.owner, refund);
             emit RewardEscrowRefunded(projectId, refund);
@@ -401,6 +316,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
 
     function addValidator(uint256 projectId, address validator) external {
         if (projects[projectId].owner != msg.sender) revert NotProjectOwner();
+        if (openDisputesByProject[projectId] > 0) revert OpenDisputeOutstanding();
         if (validator == address(0)) revert ZeroAddress();
         if (rep[validator] < VALIDATOR_REP) revert NotAValidator();
         isValidator[projectId][validator] = true;
@@ -409,14 +325,11 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
 
     function removeValidator(uint256 projectId, address validator) external {
         if (projects[projectId].owner != msg.sender) revert NotProjectOwner();
+        if (openDisputesByProject[projectId] > 0) revert OpenDisputeOutstanding();
         isValidator[projectId][validator] = false;
         emit ValidatorRemoved(projectId, validator);
     }
 
-    /// @notice Постановка выдачи репутации в таймлок.
-    /// @dev Защита от мгновенного создания валидаторов/арбитров при
-    ///      компрометации ключа owner. Активную очередь нельзя перезаписать
-    ///      или просуммировать: сначала cancelRepGrant, затем новый вызов.
     function queueRepGrant(address user, uint256 amount) external onlyOwner {
         if (user == address(0)) revert ZeroAddress();
         if (amount == 0) revert InvalidStatus();
@@ -434,14 +347,10 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
 
     function executeRepGrant(address user) external nonReentrant {
         RepGrant memory grant = pendingRepGrants[user];
-        // Активной очереди нет: либо её никогда не было, либо она уже
-        // исполнена/отменена (delete обнуляет и amount, и eta).
         if (grant.eta == 0 || grant.amount == 0) revert NothingToRetry();
         if (block.timestamp < grant.eta) revert TimelockNotReady();
 
         delete pendingRepGrants[user];
-        // Именно += : rep, начисленная за работы через validateWork,
-        // должна сохраниться, а не быть перезаписана.
         rep[user] += grant.amount;
         emit RepGranted(user, grant.amount);
     }
@@ -469,7 +378,27 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
             validatorOf: address(0),
             escrow: 0
         });
+        workSubmittedAt[workId] = block.timestamp;
         emit WorkSubmitted(workId, projectId, msg.sender, msg.value);
+    }
+
+    /// @notice Возврат депозита автора по зависшей PENDING-работе.
+    /// @dev Доступно, если проект деактивирован (валидация невозможна) или
+    ///      истёк PENDING_WORK_TIMEOUT. Работа переводится в CANCELLED:
+    ///      валидировать и оспаривать её больше нельзя.
+    function cancelPendingWork(uint256 workId) external nonReentrant {
+        Work storage w = works[workId];
+        if (w.status != WorkStatusV6.PENDING) revert InvalidStatus();
+        if (w.author != msg.sender) revert NotAuthorOrOwner();
+        if (projects[w.projectId].active && block.timestamp <= workSubmittedAt[workId] + PENDING_WORK_TIMEOUT) {
+            revert DisputeWindowOpen();
+        }
+
+        uint256 dep = w.deposit;
+        w.deposit = 0;
+        w.status = WorkStatusV6.CANCELLED;
+        _credit(w.author, dep);
+        emit WorkCancelled(workId, w.author, dep);
     }
 
     function validateWork(uint256 workId, uint8, uint8, bool approve) external nonReentrant {
@@ -479,10 +408,11 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         Project storage p = projects[w.projectId];
         if (!p.active) revert ProjectInactive();
 
-        // Владелец проекта и автор не могут валидировать (фикс C-2)
         if (p.owner == msg.sender) revert CannotValidateOwnWork();
         if (w.author == msg.sender) revert CannotValidateOwnWork();
         if (!isValidator[w.projectId][msg.sender]) revert NotAValidator();
+        // rep могла быть срезана после addValidator — проверяем актуальную.
+        if (rep[msg.sender] < VALIDATOR_REP) revert RepTooLow();
 
         w.validatorOf = msg.sender;
 
@@ -490,26 +420,24 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
             uint256 dep = w.deposit;
             w.deposit = 0;
             w.status = WorkStatusV6.REJECTED;
+            uint256 end = block.timestamp + DISPUTE_WINDOW;
+            workDisputeWindowEnd[workId] = end;
+            projectLastRejectWindowEnd[w.projectId] = end;
             _credit(w.author, dep);
             emit WorkRejected(workId, msg.sender);
             return;
         }
 
-        // Approve: награда резервируется из эскроу проекта (минта нет).
-        // Проверка до любых изменений состояния работы: при нехватке
-        // эскроу проект обязан пополнить резерв до одобрения.
         uint256 reward = p.reward;
         if (p.rewardEscrow < reward) revert InsufficientRewardEscrow();
         p.rewardEscrow -= reward;
 
-        // Депозит возвращается ДО обнуления (фикс H-3)
         uint256 depositToRefund = w.deposit;
         w.deposit = 0;
         w.status = WorkStatusV6.APPROVED_PENDING;
         w.escrow = reward;
         workDisputeWindowEnd[workId] = block.timestamp + DISPUTE_WINDOW;
         _credit(w.author, depositToRefund);
-        _grantApprovalRep(workId);
 
         emit WorkApprovedPending(workId, msg.sender, workDisputeWindowEnd[workId], reward);
     }
@@ -521,9 +449,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         if (block.timestamp <= workDisputeWindowEnd[workId]) revert DisputeWindowOpen();
         if (w.escrow == 0) revert InvalidStatus();
 
-        // approve уже начислил rep; вызов идемпотентен и нужен только на
-        // случай, если в будущем появятся пути без немедленного начисления.
-        _grantApprovalRep(workId);
+        _grantApprovalRep(workId, true);
         _releaseEscrow(workId);
     }
 
@@ -538,14 +464,21 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
 
         isJuror[msg.sender] = true;
         jurorStake[msg.sender] = msg.value;
+        jurorJoinedBlock[msg.sender] = block.number;
         activeJurors.push(msg.sender);
         emit JurorJoined(msg.sender, msg.value);
     }
 
     function leaveJuror() external nonReentrant {
         if (!isJuror[msg.sender]) revert NotAValidator();
-        // Нельзя выйти, пока стейк зарезервирован под активный спор (фикс C-5)
         if (lockedStakes[msg.sender] != 0) revert StakeLocked();
+        // A-2/#4: assignJury доступен в течение всего SEED_WINDOW после
+        // seed-блока, поэтому выход из пула запрещён на весь этот интервал,
+        // пока есть открытый спор. Иначе арбитр может выйти после раскрытия
+        // blockhash и перебрать состав жюри (grinding).
+        if (openDisputeCount > 0 && block.number <= lastSeedBlock + SEED_WINDOW) {
+            revert DisputeWindowOpen();
+        }
 
         uint256 stake = jurorStake[msg.sender];
         if (stake == 0) revert NothingToWithdraw();
@@ -560,12 +493,13 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
 
     function _removeJuror(address juror) internal {
         uint256 len = activeJurors.length;
-        for (uint256 i = 0; i < len; i++) {
+        for (uint256 i; i < len;) {
             if (activeJurors[i] == juror) {
                 activeJurors[i] = activeJurors[len - 1];
                 activeJurors.pop();
                 break;
             }
+            unchecked { ++i; }
         }
     }
 
@@ -578,26 +512,26 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         nonReentrant
         returns (uint256 disputeId)
     {
-        // Работа может быть оспорена только один раз (фикс C-1/C-6)
         if (disputeResolved[workId]) revert InvalidStatus();
 
         Work storage w = works[workId];
         if (w.author == address(0)) revert InvalidStatus();
 
-        Project memory p = projects[w.projectId];
-        if (!p.active) revert ProjectInactive();
-
-        // Депозит масштабируется от награды проекта
-        if (msg.value != disputeDeposit(w.projectId)) revert WrongDeposit();
+        Project storage p = projects[w.projectId];
+        if (msg.value != _depositAt(p.reward)) revert WrongDeposit();
 
         if (w.status == WorkStatusV6.REJECTED) {
+            // Отклонённую работу автор вправе оспорить даже после деактивации
+            // проекта: право на спор уже возникло, а деактивация до конца
+            // окна запрещена projectLastRejectWindowEnd.
             if (msg.sender != w.author) revert NotAuthorOrOwner();
         } else if (w.status == WorkStatusV6.APPROVED_PENDING) {
-            if (block.timestamp > workDisputeWindowEnd[workId]) revert DisputeWindowClosed();
+            if (!p.active) revert ProjectInactive();
             if (msg.sender != p.owner) revert NotAuthorOrOwner();
         } else {
             revert InvalidStatus();
         }
+        if (block.timestamp > workDisputeWindowEnd[workId]) revert DisputeWindowClosed();
 
         disputeId = disputeCount++;
         Dispute storage d = disputes[disputeId];
@@ -605,22 +539,18 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         d.initiator = msg.sender;
         d.reasonURI = reasonURI;
         d.createdAt = block.timestamp;
-        // Жюри выбирается позже, по хэшу будущего блока: инициатор
-        // не может подобрать состав жюри, выбирая момент открытия спора.
         d.seedBlock = block.number + SEED_DELAY;
         d.priorStatus = w.status;
         d.deposit = msg.value;
         d.status = DisputeStatus.OPEN;
         openDisputesByProject[w.projectId] += 1;
+        openDisputeCount += 1;
+        lastSeedBlock = d.seedBlock;
 
         w.status = WorkStatusV6.DISPUTED;
         emit DisputeOpened(disputeId, workId, msg.sender, reasonURI);
     }
 
-    /// @notice Выбор жюри по хэшу блока, зафиксированного при открытии спора.
-    /// @dev Permissionless: вызвать может любой после созревания seed-блока.
-    ///      Состав выбирается частичным перемешиванием Фишера–Йетса по
-    ///      списку подходящих арбитров — равномерно, без циклического скана.
     function assignJury(uint256 disputeId) external nonReentrant {
         Dispute storage d = disputes[disputeId];
         if (d.status != DisputeStatus.OPEN) revert DisputeNotOpen();
@@ -634,25 +564,25 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         if (blockHash == 0) revert SeedNotReady();
 
         Work storage w = works[d.workId];
-        Project memory p = projects[w.projectId];
+        address pOwner = projects[w.projectId].owner;
 
-        // Собираем всех подходящих арбитров
         uint256 poolSize = activeJurors.length;
         address[] memory eligible = new address[](poolSize);
         uint256 eligibleCount;
+        uint256 joinCutoff = _joinCutoff(seedBlock);
 
-        for (uint256 i = 0; i < poolSize; i++) {
+        for (uint256 i; i < poolSize;) {
             address candidate = activeJurors[i];
-            if (!isJuror[candidate]) continue;
-            if (lockedStakes[candidate] != 0) continue;
-            if (_isStakeholder(candidate, w, p, d.initiator)) continue;
-            eligible[eligibleCount++] = candidate;
+            if (_isEligible(candidate, w, pOwner, d.initiator, joinCutoff)) {
+                eligible[eligibleCount++] = candidate;
+            }
+            unchecked { ++i; }
         }
         if (eligibleCount < JURY_SIZE) revert NotEnoughJurors();
 
         uint256 rnd = uint256(keccak256(abi.encodePacked(blockHash, disputeId, address(this))));
 
-        for (uint256 i = 0; i < JURY_SIZE; i++) {
+        for (uint256 i; i < JURY_SIZE;) {
             rnd = uint256(keccak256(abi.encodePacked(rnd, i)));
             uint256 j = i + (rnd % (eligibleCount - i));
 
@@ -662,6 +592,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
             d.jury[i] = chosen;
             lockedStakes[chosen] = JUROR_STAKE;
             totalLockedStakes += JUROR_STAKE;
+            unchecked { ++i; }
         }
 
         d.juryAssigned = true;
@@ -671,23 +602,35 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         emit JuryAssigned(disputeId, d.jury[0], d.jury[1], d.jury[2]);
     }
 
-    /// @notice Отмена спора, если жюри так и не было назначено.
-    /// @dev Возвращает депозит инициатору. disputeResolved не ставится:
-    ///      решения не было, поэтому работу можно оспорить снова.
     function cancelDispute(uint256 disputeId) external nonReentrant {
         Dispute storage d = disputes[disputeId];
         if (d.status != DisputeStatus.OPEN) revert DisputeNotOpen();
         if (d.juryAssigned) revert JuryAlreadyAssigned();
-        if (block.number <= d.seedBlock + SEED_WINDOW) revert DisputeWindowOpen();
-
-        d.status = DisputeStatus.CANCELLED;
 
         Work storage w = works[d.workId];
+        uint256 seedBlock = d.seedBlock;
+        bool seedExpired = block.number > seedBlock + SEED_WINDOW;
+        if (!seedExpired) {
+            // F-6: если после фильтра кандидатов меньше JURY_SIZE, ждать
+            // SEED_WINDOW бессмысленно — жюри уже не соберётся.
+            address pOwner = projects[w.projectId].owner;
+            bool lowEligible = block.number > seedBlock && _eligibleCount(d, w, pOwner) < JURY_SIZE;
+            if (!lowEligible) revert DisputeWindowOpen();
+        }
+
+        d.status = DisputeStatus.CANCELLED;
         openDisputesByProject[w.projectId] -= 1;
-        // Решения не было: возвращаем работу в исходное состояние
-        w.status = (d.priorStatus == WorkStatusV6.APPROVED_PENDING)
-            ? WorkStatusV6.APPROVED_PENDING
-            : WorkStatusV6.REJECTED;
+        openDisputeCount -= 1;
+        w.status = d.priorStatus;
+
+        // F-8: продлеваем окно только один раз на работу; повторная отмена
+        // возвращает депозит, но окно не двигает.
+        if (!windowExtended[d.workId]) {
+            windowExtended[d.workId] = true;
+            uint256 newEnd = block.timestamp + DISPUTE_WINDOW;
+            workDisputeWindowEnd[d.workId] = newEnd;
+            if (d.priorStatus == WorkStatusV6.REJECTED) projectLastRejectWindowEnd[w.projectId] = newEnd;
+        }
 
         _credit(d.initiator, d.deposit);
         emit DisputeCancelled(disputeId, d.deposit);
@@ -718,6 +661,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         if (d.commits[msg.sender] != expectedHash) revert InvalidReveal();
 
         d.revealed[msg.sender] = true;
+        d.revealedAuthor[msg.sender] = supportAuthor;
         if (supportAuthor) d.votesForAuthor++;
         else d.votesForValidator++;
         emit VoteRevealed(disputeId, msg.sender, supportAuthor);
@@ -731,123 +675,192 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
 
         Work storage w = works[d.workId];
         if (w.status != WorkStatusV6.DISPUTED) revert InvalidStatus();
-        Project memory p = projects[w.projectId];
+        Project storage p = projects[w.projectId];
 
         uint256 totalVotes = d.votesForAuthor + d.votesForValidator;
-
         uint256 winnerHalf = (d.deposit * WINNER_SHARE_BPS) / 10_000;
         uint256 jurorPool = (d.deposit * JUROR_REWARD_BPS) / 10_000;
-        uint256 protocolPool = d.deposit - winnerHalf - jurorPool;
-        uint256 rewardPerJuror = jurorPool / JURY_SIZE;
-        uint256 jurorRewardsPaid;
 
-        for (uint256 i = 0; i < JURY_SIZE; i++) {
+        bool authorWins = d.votesForAuthor > d.votesForValidator;
+        bool decided = totalVotes >= 2 && d.votesForAuthor != d.votesForValidator;
+
+        // F-14: экономический победитель. При победе валидатора на
+        // APPROVED_PENDING выигрывает владелец проекта (инициатор спора),
+        // иначе — отклонивший валидатор.
+        address winner = authorWins
+            ? w.author
+            : (d.priorStatus == WorkStatusV6.APPROVED_PENDING ? p.owner : w.validatorOf);
+
+        uint256 unallocated = _settleJury(d, decided, authorWins, winner, jurorPool, winnerHalf);
+
+        if (!decided) {
+            d.status = DisputeStatus.CANCELLED;
+            openDisputesByProject[w.projectId] -= 1;
+            openDisputeCount -= 1;
+
+            if (totalVotes < 2) {
+                // Жюри не явилось. F-12: инициатору возвращается unallocated,
+                // а слэш неявившихся компенсирует не более winnerHalf (учтён
+                // в _settleJury) — симметрично для totalVotes == 0 и == 1.
+                // F-16/F-1: потерянный winnerHalf учитывается как сожжённый.
+                burnedEth += winnerHalf;
+                _credit(d.initiator, unallocated);
+                w.status = d.priorStatus;
+                uint256 newEnd = block.timestamp + DISPUTE_WINDOW;
+                workDisputeWindowEnd[d.workId] = newEnd;
+                if (d.priorStatus == WorkStatusV6.REJECTED) projectLastRejectWindowEnd[w.projectId] = newEnd;
+                emit DisputeResolved(disputeId, DisputeStatus.CANCELLED, d.votesForAuthor, d.votesForValidator);
+                return;
+            }
+
+            // Ничья 1-1: одобрение/отклонение остаётся в силе.
+            // F-2/F-16: unallocated сжигается (не owner()).
+            burnedEth += unallocated;
+            _credit(d.initiator, winnerHalf);
+            if (d.priorStatus == WorkStatusV6.APPROVED_PENDING) {
+                _grantApprovalRep(d.workId, true);
+                // На APPROVED_PENDING escrow всегда зарезервирован (> 0).
+                _releaseEscrow(d.workId);
+            } else {
+                w.status = WorkStatusV6.REJECTED;
+            }
+            disputeResolved[d.workId] = true;
+            emit DisputeResolved(disputeId, DisputeStatus.CANCELLED, d.votesForAuthor, d.votesForValidator);
+            return;
+        }
+
+        if (authorWins) {
+            d.status = DisputeStatus.RESOLVED_AUTHOR;
+            if (d.priorStatus == WorkStatusV6.REJECTED) {
+                // Валидатор отклонил ошибочно: слэш, без +1 rep.
+                _slashHalf(w.validatorOf);
+                _payAuthorFromEscrow(d.workId, p.reward, false);
+            } else if (w.escrow > 0) {
+                // Валидатор одобрил верно: не слэшим, начисляем rep.
+                _grantApprovalRep(d.workId, true);
+                _releaseEscrow(d.workId);
+            } else {
+                _payAuthorFromEscrow(d.workId, p.reward, true);
+            }
+            _credit(w.author, winnerHalf);
+        } else {
+            d.status = DisputeStatus.RESOLVED_VALIDATOR;
+            w.status = WorkStatusV6.REJECTED;
+            _slashHalf(w.author);
+            // Если валидатор одобрил, а спор он проиграл — слэшим и его.
+            if (d.priorStatus == WorkStatusV6.APPROVED_PENDING) _slashHalf(w.validatorOf);
+
+            uint256 amount = w.escrow;
+            if (amount > 0) {
+                w.escrow = 0;
+                // F-4: деактивация запрещена при openDisputes > 0, поэтому
+                // проект, по которому решается спор, всегда активен —
+                // escrow возвращается в rewardEscrow, не протоколу.
+                p.rewardEscrow += amount;
+                emit RewardEscrowReturned(d.workId, amount);
+            }
+
+            _credit(winner, winnerHalf);
+        }
+        // F-14: нераспределённый остаток уходит экономическому победителю.
+        _credit(winner, unallocated);
+
+        disputeResolved[d.workId] = true;
+        // F-7: решение по REJECTED-работе терминально. Сбрасываем окно,
+        // только если оно последнее по проекту: более поздняя отклонённая
+        // работа сохраняет своё право на спор и не должна блокироваться.
+        if (
+            d.priorStatus == WorkStatusV6.REJECTED
+                && projectLastRejectWindowEnd[w.projectId] == workDisputeWindowEnd[d.workId]
+        ) {
+            projectLastRejectWindowEnd[w.projectId] = 0;
+        }
+        openDisputesByProject[w.projectId] -= 1;
+        openDisputeCount -= 1;
+        emit DisputeResolved(disputeId, d.status, d.votesForAuthor, d.votesForValidator);
+    }
+
+    /// @dev Разблокировка стейков, слэш неявившихся и выплата жюри.
+    ///      F-2: слэш и unallocated идут победившей стороне; при CANCELLED
+    ///      (нет решения) слэш сжигается, unallocated возвращается вызывающим.
+    ///      F-9/F-12: при недоборе (totalVotes < 2, включая 1 reveal) часть
+    ///      слэша возвращается инициатору не более winnerHalf, остаток — в
+    ///      burnedEth; при ничьей 1-1 весь слэш неявившегося уходит в burnedEth.
+    ///      F-14: слэш победившей стороне начисляется на winner (на
+    ///      APPROVED_PENDING при победе валидатора — владельцу проекта).
+    function _settleJury(
+        Dispute storage d,
+        bool decided,
+        bool authorWins,
+        address winner,
+        uint256 jurorPool,
+        uint256 winnerHalf
+    ) internal returns (uint256 unallocated) {
+        uint256 majorityCount;
+        uint256 totalVotes = d.votesForAuthor + d.votesForValidator;
+        uint256 initiatorRebate = winnerHalf;
+
+        for (uint256 i; i < JURY_SIZE;) {
             address juror = d.jury[i];
-
             uint256 locked = lockedStakes[juror];
             if (locked < JUROR_STAKE) revert StakeAccountingError();
             lockedStakes[juror] = locked - JUROR_STAKE;
             totalLockedStakes -= JUROR_STAKE;
 
             if (!d.revealed[juror]) {
-                // Не раскрыл голос — стейк уходит протоколу, арбитр удаляется
                 uint256 stake = jurorStake[juror];
                 jurorStake[juror] = 0;
                 isJuror[juror] = false;
                 _removeJuror(juror);
-                _credit(owner(), stake);
-                emit JurorSlashed(juror, stake);
-            } else {
-                jurorRewardsPaid += rewardPerJuror;
-                _credit(juror, rewardPerJuror);
-            }
-        }
 
-        // Остаток пула жюри (округление/слэш) уходит протоколу
-        uint256 unallocated = jurorPool - jurorRewardsPaid;
-        uint256 protocolShare = protocolPool + unallocated;
-
-        // Меньше 2 голосов или ничья 1-1 — решение не принято
-        if (totalVotes < 2 || d.votesForAuthor == d.votesForValidator) {
-            d.status = DisputeStatus.CANCELLED;
-            _credit(d.initiator, winnerHalf);
-            _credit(owner(), protocolShare);
-            openDisputesByProject[w.projectId] -= 1;
-
-            if (d.priorStatus == WorkStatusV6.APPROVED_PENDING) {
-                if (w.escrow > 0) {
-                    // Одобрение остаётся в силе, escrow выплачивается автору
-                    _releaseEscrow(d.workId);
+                if (decided) {
+                    _credit(winner, stake);
+                } else if (totalVotes < 2) {
+                    uint256 toInitiator = stake < initiatorRebate ? stake : initiatorRebate;
+                    if (toInitiator > 0) {
+                        initiatorRebate -= toInitiator;
+                        _credit(d.initiator, toInitiator);
+                    }
+                    burnedEth += stake - toInitiator;
                 } else {
-                    // Защитная ветка: approve всегда резервирует escrow,
-                    // поэтому на практике недостижима. Награда откладывается
-                    // до пополнения эскроу проекта.
-                    w.status = WorkStatusV6.APPROVED;
-                    pendingReward[d.workId] = p.reward;
-                    pendingRewardByProject[w.projectId] += p.reward;
-                    _grantApprovalRep(d.workId);
-                    emit RewardDeferred(d.workId, w.author, p.reward);
+                    // Ничья 1-1: стейк неявившегося не достаётся никому.
+                    burnedEth += stake;
                 }
-            } else {
-                w.status = WorkStatusV6.REJECTED;
+                emit JurorSlashed(juror, stake);
+            } else if (decided && d.revealedAuthor[juror] == authorWins) {
+                majorityCount++;
             }
-
-            disputeResolved[d.workId] = true;
-            emit DisputeResolved(disputeId, DisputeStatus.CANCELLED, d.votesForAuthor, d.votesForValidator);
-            return;
+            unchecked { ++i; }
         }
 
-        bool authorWins = d.votesForAuthor > d.votesForValidator;
-
-        if (authorWins) {
-            d.status = DisputeStatus.RESOLVED_AUTHOR;
-            _slashHalf(w.validatorOf);
-            _credit(w.author, winnerHalf);
-            _credit(owner(), protocolShare);
-
-            if (w.escrow > 0) {
-                _releaseEscrow(d.workId);
-            } else {
-                // Работа была REJECTED: награда победителю резервируется из
-                // эскроу проекта. При нехватке эскроу спор всё равно
-                // закрывается, а награда откладывается до claimReward().
-                _payAuthorFromEscrow(d.workId, p.reward);
+        uint256 paid;
+        if (decided) {
+            uint256 per = jurorPool / majorityCount;
+            for (uint256 i; i < JURY_SIZE;) {
+                address juror = d.jury[i];
+                if (d.revealed[juror] && d.revealedAuthor[juror] == authorWins) {
+                    paid += per;
+                    _credit(juror, per);
+                }
+                unchecked { ++i; }
             }
         } else {
-            d.status = DisputeStatus.RESOLVED_VALIDATOR;
-            w.status = WorkStatusV6.REJECTED;
-            _slashHalf(w.author);
-
-            uint256 amount = w.escrow;
-            if (amount > 0) {
-                w.escrow = 0;
-                // Эскроу переходит протоколу через pendingTokenWithdrawals:
-                // снимаем из обязательств, _creditToken ниже прибавит снова.
-                totalTokenObligations -= amount;
-                // Pull вместо transfer: пауза/blacklist токена не блокирует спор
-                _creditToken(owner(), amount);
-                emit TreasuryPaid(d.workId, amount);
+            uint256 per = jurorPool / JURY_SIZE;
+            for (uint256 i; i < JURY_SIZE;) {
+                address juror = d.jury[i];
+                if (d.revealed[juror]) {
+                    paid += per;
+                    _credit(juror, per);
+                }
+                unchecked { ++i; }
             }
-
-            _credit(p.owner, winnerHalf);
-            _credit(owner(), protocolShare);
         }
-
-        disputeResolved[d.workId] = true;
-        openDisputesByProject[w.projectId] -= 1;
-        emit DisputeResolved(disputeId, d.status, d.votesForAuthor, d.votesForValidator);
+        unallocated = jurorPool - paid;
     }
 
     // =====================================================================
     // ОТЛОЖЕННАЯ НАГРАДА
     // =====================================================================
-    /// @notice Выплата отложенной награды после нехватки эскроу в споре.
-    /// @dev Вызывать может любой (keeper), средства всегда идут автору.
-    ///      Если эскроу проекта всё ещё меньше награды, транзакция ревертится,
-    ///      награда остаётся в pendingReward — можно попробовать после
-    ///      topUpRewardEscrow. Идемпотентность: rewardPaid ставится в
-    ///      _releaseEscrow, а pendingReward обнуляется только вместе с
-    ///      успешным резервированием.
     function claimReward(uint256 workId) external nonReentrant {
         uint256 amount = pendingReward[workId];
         if (amount == 0) revert NothingToWithdraw();
@@ -855,13 +868,17 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         Work storage w = works[workId];
         if (w.status != WorkStatusV6.APPROVED) revert InvalidStatus();
         if (rewardPaid[workId]) revert InvalidStatus();
+        // A-6: проверка openDisputesByProject убрана. Эскроу открытого спора
+        // уже изолирован в w.escrow на validateWork/approve, поэтому выплата
+        // по другой работе не может его съесть, а блокировка создавала DoS.
 
         if (!_reserveReward(w.projectId, amount)) revert InsufficientRewardEscrow();
 
-        // CEI: после успешного резервирования обнуляем обязательство и
-        // сразу выпускаем escrow автору/протоколу по pull-схеме.
         pendingReward[workId] = 0;
         pendingRewardByProject[w.projectId] -= amount;
+        // F-3: снимаем необеспеченную надбавку, добавленную при deferred.
+        deferredObligations -= amount;
+        totalTokenObligations -= amount;
         w.escrow = amount;
         _releaseEscrow(workId);
     }
@@ -873,14 +890,13 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         return who == d.jury[0] || who == d.jury[1] || who == d.jury[2];
     }
 
-    /// @dev Стороны спора и аффилированные с проектом лица не могут быть жюри.
-    function _isStakeholder(address candidate, Work storage w, Project memory p, address initiator)
+    function _isStakeholder(address candidate, Work storage w, address pOwner, address initiator)
         internal
         view
         returns (bool)
     {
         if (candidate == w.author) return true;
-        if (candidate == p.owner) return true;
+        if (candidate == pOwner) return true;
         if (candidate == w.validatorOf) return true;
         if (candidate == initiator) return true;
         if (candidate == owner()) return true;
@@ -888,9 +904,38 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         return false;
     }
 
-    /// @dev Тянет токены в реестр и возвращает фактический прирост баланса.
-    ///      Для fee-on-transfer токена прирост меньше номинала: такой вызов
-    ///      ревертит, иначе эскроу учитывал бы несуществующие токены.
+    function _joinCutoff(uint256 seedBlock) internal pure returns (uint256) {
+        return seedBlock > SEED_DELAY ? seedBlock - SEED_DELAY : 0;
+    }
+
+    function _isEligible(
+        address candidate,
+        Work storage w,
+        address pOwner,
+        address initiator,
+        uint256 joinCutoff
+    ) internal view returns (bool) {
+        return isJuror[candidate] && lockedStakes[candidate] == 0
+            && jurorJoinedBlock[candidate] < joinCutoff
+            && rep[candidate] >= MIN_JURY_REP
+            && !_isStakeholder(candidate, w, pOwner, initiator);
+    }
+
+    /// @dev Число арбитров, прошедших фильтр assignJury. Нужно cancelDispute,
+    ///      чтобы разрешить досрочную отмену при недоборе жюри (F-6).
+    function _eligibleCount(Dispute storage d, Work storage w, address pOwner)
+        internal
+        view
+        returns (uint256 count)
+    {
+        uint256 poolSize = activeJurors.length;
+        uint256 joinCutoff = _joinCutoff(d.seedBlock);
+        for (uint256 i; i < poolSize;) {
+            if (_isEligible(activeJurors[i], w, pOwner, d.initiator, joinCutoff)) ++count;
+            unchecked { ++i; }
+        }
+    }
+
     function _pullExact(address from, uint256 amount) internal returns (uint256 received) {
         uint256 before = workToken.balanceOf(address(this));
         workToken.safeTransferFrom(from, address(this), amount);
@@ -898,12 +943,6 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         if (received < amount) revert TokenTransferShortfall(received, amount);
     }
 
-    /// @dev Резервирует награду из эскроу проекта.
-    ///      Возвращает false, если свободного эскроу меньше amount; тогда
-    ///      награда откладывается в pendingReward до пополнения.
-    ///      Перевода получателю здесь нет (pull-схема): эскроу уже
-    ///      пополнен фактически полученной суммой, поэтому проверка
-    ///      прироста нужна только на входе (_pullExact).
     function _reserveReward(uint256 projectId, uint256 amount) internal returns (bool) {
         Project storage p = projects[projectId];
         if (p.rewardEscrow < amount) return false;
@@ -911,11 +950,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         return true;
     }
 
-    /// @dev Награда по выигранному спору для REJECTED-работы: списывается
-    ///      из эскроу проекта. Если эскроу не хватает, спор НЕ блокируется:
-    ///      награда откладывается в pendingReward и выплачивается позже
-    ///      через claimReward() после topUpRewardEscrow.
-    function _payAuthorFromEscrow(uint256 workId, uint256 amount) internal {
+    function _payAuthorFromEscrow(uint256 workId, uint256 amount, bool grantValidatorRep) internal {
         if (rewardPaid[workId]) return;
         if (amount == 0) revert InvalidStatus();
 
@@ -924,21 +959,22 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         if (!_reserveReward(w.projectId, amount)) {
             pendingReward[workId] = amount;
             pendingRewardByProject[w.projectId] += amount;
+            deferredObligations += amount;
+            totalTokenObligations += amount;
             w.status = WorkStatusV6.APPROVED;
-            _grantApprovalRep(workId);
+            _grantApprovalRep(workId, grantValidatorRep);
             emit RewardDeferred(workId, w.author, amount);
             return;
         }
 
         w.escrow = amount;
-        _grantApprovalRep(workId);
+        _grantApprovalRep(workId, grantValidatorRep);
         _releaseEscrow(workId);
     }
 
-    /// @dev Выплата escrow автору и комиссии протоколу по pull-схеме.
     function _releaseEscrow(uint256 workId) internal {
         Work storage w = works[workId];
-        Project memory p = projects[w.projectId];
+        uint16 feeBps = projects[w.projectId].feeBps;
 
         uint256 amount = w.escrow;
         if (amount == 0) revert InvalidStatus();
@@ -947,11 +983,9 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         w.status = WorkStatusV6.APPROVED;
         rewardPaid[workId] = true;
 
-        uint256 fee = (amount * p.feeBps) / 10_000;
+        uint256 fee = (amount * feeBps) / 10_000;
         uint256 payout = amount - fee;
 
-        // work.escrow уже входил в обязательства; _creditToken ниже
-        // прибавит payout и fee снова, поэтому снимаем ровно payout + fee.
         totalTokenObligations -= payout + fee;
 
         _creditToken(w.author, payout);
@@ -969,24 +1003,16 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         emit RepSlashed(user, amount);
     }
 
-    /// @dev Одобрение работы: +30 автору и +1 валидатору, ровно один раз.
-    ///      Единственная точка начисления rep за одобрение. Вызывается из:
-    ///        - validateWork (награда зарезервирована из эскроу проекта);
-    ///        - finalizeWork (идемпотентно, страховка);
-    ///        - _payAuthorFromEscrow (победа автора в споре по REJECTED);
-    ///        - CANCELLED-ветки resolveDispute при priorStatus APPROVED_PENDING
-    ///          без escrow (защитная ветка).
-    ///      Идемпотентность держится на repGranted[workId]: отмена спора
-    ///      (cancelDispute) не сбрасывает флаг, поэтому approve → cancel →
-    ///      reopen → resolve не начисляет rep повторно.
-    function _grantApprovalRep(uint256 workId) internal {
+    /// @dev Начисление rep за одобрение. Для отменённого по спору отказа
+    ///      валидатору rep не начисляется (grantValidatorRep = false).
+    function _grantApprovalRep(uint256 workId, bool grantValidatorRep) internal {
         if (repGranted[workId]) return;
         repGranted[workId] = true;
         repGrantCount[workId] += 1;
 
         Work storage w = works[workId];
         rep[w.author] += REP_AUTHOR_OK;
-        if (w.validatorOf != address(0)) rep[w.validatorOf] += REP_VALIDATOR_OK;
+        if (grantValidatorRep && w.validatorOf != address(0)) rep[w.validatorOf] += REP_VALIDATOR_OK;
     }
 
     function _credit(address to, uint256 amount) internal {
@@ -1036,49 +1062,28 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         return activeJurors.length;
     }
 
-    /// @notice Депозит спора для проекта: 0.5% от награды в пределах min/max.
     function disputeDeposit(uint256 projectId) public view returns (uint256) {
         return _depositAt(projects[projectId].reward);
     }
 
-    /// @notice Экономика спора и порог безубыточности подкупа жюри.
-    /// @dev Модель подкупа. Чтобы перевернуть исход, атакующему нужны
-    ///      2 из 3 арбитров: двое купленных всегда составляют большинство.
-    ///      При успешном подкупе инициатор теряет половину депозита
-    ///      (winnerHalf возвращается, но jurorPool уходит жюри), поэтому
-    ///      его чистый выигрыш = reward - deposit/2.
-    ///      Каждому арбитру нужно компенсировать выплату, которую он
-    ///      получает за честный голос, и стейк, остающийся под риском:
-    ///      jurorPayout + JUROR_STAKE.
-    ///      Подкуп выгоден, когда
-    ///          2 * (jurorPayout + JUROR_STAKE) < reward - deposit/2.
-    ///      breakevenReward — награда, при которой неравенство обращается
-    ///      в равенство (ниже — подкуп невыгоден, выше — выгоден).
-    ///      Депозит и выплата кусочно-линейны по reward с наклоном < 1,
-    ///      поэтому неподвижная точка единственная; итерация сходится
-    ///      за 2 шага (при текущих параметрах — сразу после первого).
-    /// @return deposit        фактический депозит инициатора для проекта
-    /// @return jurorPool      доля депозита, идущая жюри (50%)
-    /// @return jurorPayout    выплата одному арбитру при раскрытии голоса
-    /// @return breakevenReward порог безубыточности подкупа большинства
+    /// @notice Экономика спора. Награда жюри делится только между
+    ///      раскрывшими за большинство (в решении 2-1 это jurorPool / 2).
+    ///      Стейк раскрывшего не под риском (слэш только за нераскрытие),
+    ///      поэтому в цене подкупа JUROR_STAKE не учитывается.
+    ///      #7: breakevenReward убран — это была константа MIN_DISPUTE_DEPOSIT,
+    ///      не зависящая от reward и вводившая в заблуждение. Точка
+    ///      окупаемости подкупа зависит от reward и курса WORK/ETH; её должен
+    ///      вычислять вызывающий из deposit/jurorPool/jurorPayout.
     function disputeEconomics(uint256 projectId)
         public
         view
-        returns (uint256 deposit, uint256 jurorPool, uint256 jurorPayout, uint256 breakevenReward)
+        returns (uint256 deposit, uint256 jurorPool, uint256 jurorPayout)
     {
         deposit = _depositAt(projects[projectId].reward);
         jurorPool = (deposit * JUROR_REWARD_BPS) / 10_000;
-        jurorPayout = jurorPool / JURY_SIZE;
-
-        uint256 r;
-        for (uint256 i = 0; i < 4; i++) {
-            uint256 d = _depositAt(r);
-            r = d / 2 + 2 * (((d * JUROR_REWARD_BPS) / 10_000) / JURY_SIZE + JUROR_STAKE);
-        }
-        breakevenReward = r;
+        jurorPayout = jurorPool / 2;
     }
 
-    /// @dev Депозит для произвольной награды: 0.5% в пределах min/max.
     function _depositAt(uint256 reward) internal pure returns (uint256) {
         uint256 scaled = (reward * DISPUTE_DEPOSIT_BPS) / 10_000;
         if (scaled < MIN_DISPUTE_DEPOSIT) return MIN_DISPUTE_DEPOSIT;
@@ -1094,7 +1099,6 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         return disputes[disputeId].seedBlock;
     }
 
-    /// @notice Компактное состояние спора для интеграций и инвариант-тестов.
     function disputeState(uint256 disputeId)
         external
         view
@@ -1113,11 +1117,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     // =====================================================================
     // АДМИНИСТРИРОВАНИЕ
     // =====================================================================
-    /// @dev Отказ от владения запрещён: owner() получает комиссии, escrow
-    ///      проигравшей стороны и слэши, поэтому нулевой адрес недопустим.
     function renounceOwnership() public override {
         revert CannotRenounceOwnership();
     }
-
-    receive() external payable {}
 }

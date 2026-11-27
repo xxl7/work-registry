@@ -25,6 +25,10 @@ jobs:
       - name: Show Forge version
         run: forge --version
 
+      # F-11: legacy via_ir=false не проходит EIP-170 margin; деплой только default.
+      - name: Assert deploy profile uses via_ir
+        run: forge config | grep -q '^via_ir = true$'
+
       - name: Run Forge fmt
         run: forge fmt --check
 

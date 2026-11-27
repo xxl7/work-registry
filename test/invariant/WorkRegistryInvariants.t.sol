@@ -84,8 +84,41 @@ contract WorkRegistryHandler {
         _progressAll();
     }
 
-    function openDispute(uint256 workSeed) external {
-        if (disputeIds.length >= MAX_DISPUTES) return;
+    /// @dev Финализация одобренной работы: начисляет rep и выплачивает
+    ///      эскроу. Нужна, чтобы handler покрывал ветку finalizeWork.
+    function finalizeWork(uint256 workSeed) external {
+        (bool ok, uint256 wid) = _workAt(workSeed);
+        if (!ok) return;
+
+        (, WorkRegistryV6.WorkStatusV6 st) = _workState(wid);
+        if (st != WorkRegistryV6.WorkStatusV6.APPROVED_PENDING) return;
+
+        uint256 end = registry.workDisputeWindowEnd(wid);
+        if (block.timestamp <= end) vm.warp(end + 1);
+
+        try registry.finalizeWork(wid) {} catch {}
+
+        _progressAll();
+    }
+
+    /// @dev Возврат депозита по зависшей PENDING-работе (автор).
+    function cancelPendingWork(uint256 workSeed) external {
+        (bool ok, uint256 wid) = _workAt(workSeed);
+        if (!ok) return;
+
+        (, WorkRegistryV6.WorkStatusV6 st) = _workState(wid);
+        if (st != WorkRegistryV6.WorkStatusV6.PENDING) return;
+
+        uint256 deadline = registry.workSubmittedAt(wid) + registry.PENDING_WORK_TIMEOUT();
+        if (block.timestamp <= deadline) vm.warp(deadline + 1);
+
+        vm.prank(author);
+        try registry.cancelPendingWork(wid) {} catch {}
+
+        _progressAll();
+    }
+
+    function openDispute(uint256 workSeed) external {        if (disputeIds.length >= MAX_DISPUTES) return;
 
         (bool ok, uint256 wid) = _workAt(workSeed);
         if (!ok) return;
@@ -130,7 +163,7 @@ contract WorkRegistryHandler {
         _progressAll();
     }
 
-    function vote(uint256 disputeSeed, bool supportAuthor) external {
+    function vote(uint256 disputeSeed, uint256 mode, bool supportAuthor) external {
         (bool ok, uint256 did) = _disputeAt(disputeSeed);
         if (!ok) return;
 
@@ -144,25 +177,41 @@ contract WorkRegistryHandler {
         if (st != WorkRegistryV6.DisputeStatus.OPEN || !assigned) return;
         if (block.timestamp > commitDeadline) return;
 
-        address[3] memory jury = registry.getJury(did);
-        bytes32 salt = keccak256(abi.encodePacked("salt", did));
-
-        for (uint256 i = 0; i < 3; i++) {
-            vm.prank(jury[i]);
-            try registry.commitVote(did, keccak256(abi.encodePacked(supportAuthor, salt, did, jury[i]))) {}
-            catch {}
-        }
-
+        _commitAll(did, mode, supportAuthor);
         vm.warp(commitDeadline + 1);
-
-        for (uint256 i = 0; i < 3; i++) {
-            vm.prank(jury[i]);
-            try registry.revealVote(did, supportAuthor, salt) {} catch {}
-        }
-
+        _revealSome(did, mode, supportAuthor);
         vm.warp(revealDeadline + 1);
 
         _progressAll();
+    }
+
+    function _commitAll(uint256 did, uint256 mode, bool supportAuthor) internal {
+        address[3] memory jury = registry.getJury(did);
+        bytes32 salt = keccak256(abi.encodePacked("salt", did));
+        uint256 pattern = mode % 5;
+        for (uint256 i = 0; i < 3; i++) {
+            bool support = _supportAt(pattern, i, supportAuthor);
+            vm.prank(jury[i]);
+            try registry.commitVote(did, keccak256(abi.encodePacked(support, salt, did, jury[i]))) {}
+            catch {}
+        }
+    }
+
+    function _revealSome(uint256 did, uint256 mode, bool supportAuthor) internal {
+        address[3] memory jury = registry.getJury(did);
+        bytes32 salt = keccak256(abi.encodePacked("salt", did));
+        uint256 pattern = mode % 5;
+        uint256 reveals = pattern == 0 || pattern == 1 ? 3 : pattern == 2 ? 2 : pattern == 3 ? 1 : 0;
+        for (uint256 i = 0; i < reveals; i++) {
+            vm.prank(jury[i]);
+            try registry.revealVote(did, _supportAt(pattern, i, supportAuthor), salt) {} catch {}
+        }
+    }
+
+    function _supportAt(uint256 pattern, uint256 i, bool supportAuthor) internal pure returns (bool) {
+        if (pattern == 1 && i == 2) return !supportAuthor;
+        if (pattern == 2 && i == 1) return !supportAuthor;
+        return supportAuthor;
     }
 
     function resolveDispute(uint256 disputeSeed) external {
@@ -258,13 +307,11 @@ contract WorkRegistryHandler {
     /// @dev Вывод ETH-обязательств: проверяем, что totalPendingEth
     ///      уменьшается синхронно с pendingWithdrawals.
     function withdraw(uint256 seed) external {
-        address who;
-        uint256 pick = seed % 6;
-        if (pick == 0) who = projectOwner;
-        else if (pick == 1) who = author;
-        else who = jurors[pick - 2];
+        address[7] memory who =
+            [projectOwner, author, jurors[0], jurors[1], jurors[2], jurors[3], registry.owner()];
+        address pick = who[seed % 7];
 
-        vm.prank(who);
+        vm.prank(pick);
         try registry.withdraw() {} catch {}
 
         _progressAll();
@@ -369,7 +416,6 @@ contract WorkRegistryInvariantsTest is Test {
     function setUp() public {
         token = new WorkToken(address(this));
         registry = new WorkRegistryV6(address(token), address(this));
-        token.grantRole(token.MINTER_ROLE(), address(registry));
 
         registry.queueRepGrant(validator, 100);
         registry.queueRepGrant(j1, 50);
@@ -396,9 +442,7 @@ contract WorkRegistryInvariantsTest is Test {
         token.approve(address(registry), type(uint256).max);
 
         vm.prank(projectOwner);
-        projectId = registry.registerProject(
-            REWARD, WORK_DEPOSIT, FEE_BPS, WorkRegistryV6.ValidationMode.DELEGATED
-        );
+        projectId = registry.registerProject(REWARD, WORK_DEPOSIT, FEE_BPS);
         vm.prank(projectOwner);
         registry.addValidator(projectId, validator);
 
@@ -410,6 +454,10 @@ contract WorkRegistryInvariantsTest is Test {
         registry.becomeJuror{value: 0.05 ether}();
         vm.prank(j4);
         registry.becomeJuror{value: 0.05 ether}();
+
+        // Арбитры должны успеть «состариться»: assignJury берёт только тех,
+        // кто вступил строго до блока openDispute (защита от post-seed grind).
+        vm.roll(block.number + 10);
 
         address[4] memory js = [j1, j2, j3, j4];
         handler = new WorkRegistryHandler(
@@ -432,7 +480,7 @@ contract WorkRegistryInvariantsTest is Test {
     }
 
     function invariant_TotalSupplyCap() public view {
-        assertLe(token.totalSupply(), registry.MAX_TOTAL_SUPPLY(), "totalSupply above MAX_TOTAL_SUPPLY");
+        assertLe(token.totalSupply(), token.MAX_SUPPLY(), "totalSupply above MAX_SUPPLY");
     }
 
     function invariant_DisputeTerminal() public view {
@@ -494,7 +542,7 @@ contract WorkRegistryInvariantsTest is Test {
     function invariant_DeactivationRespectsPendingReward() public view {
         uint256 projects = registry.projectCount();
         for (uint256 pid = 0; pid < projects; pid++) {
-            (,,,, bool active,,,) = registry.projects(pid);
+            (,,,, bool active,) = registry.projects(pid);
             if (active) continue;
 
             assertEq(
@@ -502,40 +550,65 @@ contract WorkRegistryInvariantsTest is Test {
                 0,
                 "inactive project keeps pending reward"
             );
+            assertEq(
+                registry.openDisputesByProject(pid),
+                0,
+                "inactive project keeps open dispute"
+            );
         }
     }
 
     /// @dev Solvency: контракт всегда держит ETH не меньше суммы всех
     ///      обязательств перед пользователями. totalPendingEth растёт в
-    ///      _credit и уменьшается в withdraw.
+    ///      _credit и уменьшается в withdraw. totalLockedStakes — ETH,
+    ///      заблокированный в активных спорах; burnedEth — слэш, который
+    ///      остаётся на контракте, но никому не причитается (F-9).
+    ///      totalTokenObligations номинирован в WORK и проверяется отдельно
+    ///      в invariant_TokenSolvency; ETH-эквивалента без оракула нет.
     function invariant_EthSolvency() public view {
+        uint256 liabilities =
+            registry.totalPendingEth() + registry.totalLockedStakes() + registry.burnedEth();
         assertGe(
             address(registry).balance,
-            registry.totalPendingEth(),
-            "ETH balance below pending obligations"
+            liabilities,
+            "ETH balance below pending + locked + burned"
         );
     }
 
     /// @dev Токен-solvency: контракт держит WORK не меньше суммы
-    ///      rewardEscrow + work.escrow + pendingTokenWithdrawals.
+    ///      обеспеченных обязательств (totalTokenObligations минус
+    ///      необеспеченные deferredObligations = Σ pendingReward).
     function invariant_TokenSolvency() public view {
         assertGe(
-            token.balanceOf(address(registry)),
+            token.balanceOf(address(registry)) + registry.deferredObligations(),
             registry.totalTokenObligations(),
-            "WORK balance below token obligations"
+            "WORK balance below backed token obligations"
         );
     }
 
     /// @dev Точность running-sum: в сценариях handler нет stray-токенов и
-    ///      fee-on-transfer, поэтому баланс обязан равняться обязательствам.
+    ///      fee-on-transfer, поэтому баланс обязан равняться обеспеченным
+    ///      обязательствам (totalTokenObligations - deferredObligations).
     ///      В проде это равенство не гарантировано (S-9, прямые переводы),
     ///      гарантируется только >= (invariant_TokenSolvency).
     function invariant_TokenObligationsExact() public view {
         assertEq(
-            token.balanceOf(address(registry)),
+            token.balanceOf(address(registry)) + registry.deferredObligations(),
             registry.totalTokenObligations(),
             "running-sum drifted from WORK balance"
         );
+        assertEq(
+            registry.deferredObligations(),
+            _sumPendingReward(),
+            "deferredObligations != sum(pendingReward)"
+        );
+    }
+
+    function _sumPendingReward() internal view returns (uint256 sum) {
+        uint256 n = registry.workCount();
+        for (uint256 i = 0; i < n; i++) {
+            sum += registry.pendingReward(i);
+        }
     }
 
     function invariant_RepGrantedOnce() public view {
@@ -576,6 +649,9 @@ contract WorkRegistryEscrowShortfallFuzzTest is Test {
 
         vm.prank(validator);
         reg.validateWork(wid, 0, 0, false); // REJECTED
+
+        // Даём арбитрам «возраст»: они должны были вступить до блока спора.
+        vm.roll(block.number + 10);
 
         uint256 dep = reg.disputeDeposit(pid);
         vm.prank(author);
@@ -638,12 +714,13 @@ contract WorkRegistryEscrowShortfallFuzzTest is Test {
         reg = new WorkRegistryV6(address(wt), address(this));
         pid = _seedWorld(reg, wt);
 
-        if (mode == 1 || mode == 2 || mode == 3) {
-            // Деактивация возвращает весь остаток эскроу владельцу.
-            vm.prank(projectOwner);
-            reg.setProjectActive(pid, false);
-            vm.prank(projectOwner);
-            reg.setProjectActive(pid, true);
+        if (mode != 0) {
+            // Тратим эскроу проекта на другую одобренную работу, чтобы
+            // награда по тестируемой работе осталась необеспеченной.
+            vm.prank(author);
+            uint256 drain = reg.submitWork{value: WORK_DEPOSIT}(pid, "ipfs://drain", 0);
+            vm.prank(validator);
+            reg.validateWork(drain, 0, 0, true);
         }
 
         if (mode == 2) {
@@ -679,9 +756,7 @@ contract WorkRegistryEscrowShortfallFuzzTest is Test {
         wt.approve(address(reg), type(uint256).max);
 
         vm.prank(projectOwner);
-        pid = reg.registerProject(
-            REWARD, WORK_DEPOSIT, FEE_BPS, WorkRegistryV6.ValidationMode.DELEGATED
-        );
+        pid = reg.registerProject(REWARD, WORK_DEPOSIT, FEE_BPS);
         vm.prank(projectOwner);
         reg.addValidator(pid, validator);
 

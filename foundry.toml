@@ -6,6 +6,9 @@ solc_version = "0.8.24"
 # WorkRegistryV6 без оптимизатора превышает лимит EIP-170 (24 576 байт).
 optimizer = true
 optimizer_runs = 200
+# V6.2/F-11: via_ir=true обязателен для деплоя. Legacy (via_ir=false)
+# даёт margin ~1.9 KB < hard minimum 2 KB и не предназначен для деплоя.
+via_ir = true
 # Инвариант-тесты: 1000 последовательностей, глубина 100 вызовов.
 [invariant]
 runs = 1000

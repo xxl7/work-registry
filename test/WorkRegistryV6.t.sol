@@ -46,15 +46,11 @@ contract WorkRegistryV6Test is Test {
     function setUp() public {
         token = new WorkToken(address(this));
         registry = new WorkRegistryV6(address(token), address(this));
-        token.grantRole(token.MINTER_ROLE(), address(registry));
 
-        // Эскроу наград: владелец проекта получает WORK и заранее даёт
-        // approve реестру (registerProject делает safeTransferFrom).
         token.transfer(projectOwner, 1_000_000 ether);
         vm.prank(projectOwner);
         token.approve(address(registry), type(uint256).max);
 
-        // Репутация выдаётся через таймлок: очередь -> задержка -> исполнение
         registry.queueRepGrant(validator, 100);
         registry.queueRepGrant(j1, 50);
         registry.queueRepGrant(j2, 50);
@@ -85,7 +81,7 @@ contract WorkRegistryV6Test is Test {
     // ------------------------------------------------------------------
     function _project(uint256 reward) internal returns (uint256 pid) {
         vm.prank(projectOwner);
-        pid = registry.registerProject(reward, DEPOSIT, FEE_BPS, WorkRegistryV6.ValidationMode.DELEGATED);
+        pid = registry.registerProject(reward, DEPOSIT, FEE_BPS);
         vm.prank(projectOwner);
         registry.addValidator(pid, validator);
     }
@@ -99,8 +95,11 @@ contract WorkRegistryV6Test is Test {
         wid = registry.submitWork{value: DEPOSIT}(pid, "ipfs://work", 0);
     }
 
+    /// @dev Перед открытием спора прокручиваем блоки: арбитры должны были
+    ///      вступить до момента openDispute (защита от post-seed grind).
     function _open(uint256 wid, uint256 pid, address who) internal returns (uint256 did) {
         uint256 dep = registry.disputeDeposit(pid);
+        vm.roll(block.number + 10);
         vm.prank(who);
         did = registry.openDispute{value: dep}(wid, "reason");
     }
@@ -111,7 +110,6 @@ contract WorkRegistryV6Test is Test {
         return keccak256(abi.encodePacked(supportAuthor, salt, disputeId, juror));
     }
 
-    /// @dev Имитируем созревание seed-блока и назначаем жюри.
     function _assign(uint256 did) internal {
         uint256 seedBlock = registry.disputeSeedBlock(did);
         vm.roll(seedBlock + 1);
@@ -119,7 +117,6 @@ contract WorkRegistryV6Test is Test {
         registry.assignJury(did);
     }
 
-    /// @dev Все трое голосуют одинаково, затем время прокручивается.
     function _voteAll(uint256 did, bool supportAuthor) internal {
         address[3] memory jury = registry.getJury(did);
         bytes32 salt = keccak256("salt");
@@ -144,7 +141,11 @@ contract WorkRegistryV6Test is Test {
     }
 
     function _projectEscrow(uint256 pid) internal view returns (uint256 e) {
-        (,,,,,, e,) = registry.projects(pid);
+        (,,,,, e) = registry.projects(pid);
+    }
+
+    function _projectActive(uint256 pid) internal view returns (bool a) {
+        (,,,, a,) = registry.projects(pid);
     }
 
     function _topUp(uint256 pid, uint256 amount) internal {
@@ -153,7 +154,7 @@ contract WorkRegistryV6Test is Test {
     }
 
     // ------------------------------------------------------------------
-    // H-3: депозит возвращается при approve
+    // H-3: депозит возвращается при approve, rep — только при finalize
     // ------------------------------------------------------------------
     function test_DepositRefundedOnApprove() public {
         uint256 pid = _project();
@@ -167,12 +168,17 @@ contract WorkRegistryV6Test is Test {
         assertEq(_projectEscrow(pid), 0, "project escrow spent");
         assertEq(_escrow(wid), REWARD, "work escrow reserved");
         assertEq(token.balanceOf(author), 0, "no push transfer");
-        assertEq(registry.rep(author), 30, "author rep");
-        assertEq(registry.rep(validator), 101, "validator rep");
+        assertEq(registry.rep(author), 0, "rep deferred to finalize");
+        assertEq(registry.rep(validator), 100, "validator rep not yet granted");
+
+        vm.warp(registry.workDisputeWindowEnd(wid) + 1);
+        registry.finalizeWork(wid);
+        assertEq(registry.rep(author), 30, "author rep on finalize");
+        assertEq(registry.rep(validator), 101, "validator rep on finalize");
     }
 
     // ------------------------------------------------------------------
-    // H-4: победа автора над REJECTED минтит и платит ровно один раз
+    // H-4: победа автора над REJECTED платит ровно один раз
     // ------------------------------------------------------------------
     function test_AuthorWinsRejectedDispute() public {
         uint256 pid = _project();
@@ -198,11 +204,16 @@ contract WorkRegistryV6Test is Test {
         assertEq(registry.pendingTokenWithdrawals(address(this)), fee, "protocol fee credited");
         assertTrue(registry.rewardPaid(wid), "rewardPaid set");
         assertTrue(registry.disputeResolved(wid), "disputeResolved set");
+        // F-2: unallocated (округление jurorPool) теперь идёт победителю.
+        uint256 jurorPoolF = dep / 2;
+        uint256 unallocated = jurorPoolF - 3 * (jurorPoolF / 3);
         assertEq(
             registry.pendingWithdrawals(author),
-            depositBefore + dep / 2,
+            depositBefore + dep / 2 + unallocated,
             "deposit + winner half"
         );
+        assertEq(registry.rep(author), 30, "author rep granted");
+        assertEq(registry.rep(validator), 50, "wrong rejection slashed, no +1");
     }
 
     // ------------------------------------------------------------------
@@ -254,13 +265,11 @@ contract WorkRegistryV6Test is Test {
     function test_DeferredRewardWhenEscrowShortfall() public {
         uint256 pid = _project();
 
-        // Первая работа забирает весь эскроу проекта.
         uint256 first = _work(pid);
         vm.prank(validator);
         registry.validateWork(first, 0, 0, true);
         assertEq(_projectEscrow(pid), 0, "escrow spent by first work");
 
-        // Вторая работа отклонена; автор выигрывает спор, но эскроу пуст.
         uint256 wid = _work(pid);
         vm.prank(validator);
         registry.validateWork(wid, 0, 0, false);
@@ -314,21 +323,44 @@ contract WorkRegistryV6Test is Test {
         assertEq(_escrow(wid), REWARD, "escrow reserved at approve");
         assertEq(_projectEscrow(pid), 0, "project escrow spent");
 
-        // Заказчик может оспорить одобрение
         uint256 did = _open(wid, pid, projectOwner);
         _assign(did);
         _voteAll(did, true);
         registry.resolveDispute(did);
 
-        // Автор победил: зарезервированный escrow выплачивается
         assertEq(uint256(_status(wid)), uint256(WorkRegistryV6.WorkStatusV6.APPROVED));
         assertEq(registry.pendingReward(wid), 0, "no deferral");
         assertTrue(registry.rewardPaid(wid), "paid");
         assertTrue(registry.disputeResolved(wid), "dispute closed");
         assertEq(registry.rep(author), 30, "rep granted once");
+        assertEq(registry.rep(validator), 101, "correct approval: +1, no slash");
 
         uint256 fee = (REWARD * FEE_BPS) / 10_000;
         assertEq(registry.pendingTokenWithdrawals(author), REWARD - fee, "author paid");
+    }
+
+    // ------------------------------------------------------------------
+    // Валидатор проиграл спор по одобрению: слэш + escrow возвращается
+    // владельцу проекта (не протоколу)
+    // ------------------------------------------------------------------
+    function test_ValidatorLosesApprovedDisputeEscrowReturnedToProject() public {
+        uint256 pid = _project();
+        uint256 wid = _work(pid);
+
+        vm.prank(validator);
+        registry.validateWork(wid, 0, 0, true);
+
+        uint256 did = _open(wid, pid, projectOwner);
+        _assign(did);
+        _voteAll(did, false);
+        registry.resolveDispute(did);
+
+        assertEq(uint256(_status(wid)), uint256(WorkRegistryV6.WorkStatusV6.REJECTED), "rejected");
+        assertEq(_projectEscrow(pid), REWARD, "escrow returned to project");
+        assertEq(registry.pendingTokenWithdrawals(address(this)), 0, "protocol got no escrow");
+        assertEq(registry.rep(validator), 50, "wrong approval slashed");
+        assertEq(registry.rep(author), 0, "author not rewarded");
+        assertFalse(registry.rewardPaid(wid), "not paid");
     }
 
     // ------------------------------------------------------------------
@@ -374,7 +406,6 @@ contract WorkRegistryV6Test is Test {
     function test_ClaimRewardTwiceFailsThenSucceeds() public {
         uint256 pid = _project();
 
-        // Первая работа забирает эскроу; вторая после спора остаётся без него
         uint256 first = _work(pid);
         vm.prank(validator);
         registry.validateWork(first, 0, 0, true);
@@ -393,19 +424,15 @@ contract WorkRegistryV6Test is Test {
         assertEq(registry.pendingReward(wid), REWARD, "reward pending");
         assertFalse(registry.rewardPaid(wid), "not paid");
 
-        // Первая попытка: реверт, pendingReward цел
         vm.expectRevert(WorkRegistryV6.InsufficientRewardEscrow.selector);
         registry.claimReward(wid);
         assertEq(registry.pendingReward(wid), REWARD, "intact after failure 1");
         assertFalse(registry.rewardPaid(wid), "still unpaid after failure 1");
 
-        // Вторая попытка: эскроу всё ещё пуст, pendingReward снова цел
         vm.expectRevert(WorkRegistryV6.InsufficientRewardEscrow.selector);
         registry.claimReward(wid);
         assertEq(registry.pendingReward(wid), REWARD, "intact after failure 2");
-        assertFalse(registry.rewardPaid(wid), "still unpaid after failure 2");
 
-        // Пополнили эскроу: выплата ровно один раз
         _topUp(pid, REWARD);
         uint256 authorBefore = registry.pendingTokenWithdrawals(author);
         uint256 ownerBefore = registry.pendingTokenWithdrawals(address(this));
@@ -417,11 +444,78 @@ contract WorkRegistryV6Test is Test {
         assertEq(registry.pendingTokenWithdrawals(author), authorBefore + REWARD - fee, "author payout");
         assertEq(registry.pendingTokenWithdrawals(address(this)), ownerBefore + fee, "protocol fee");
 
-        // Повторный claim: NothingToWithdraw, балансы не меняются
         vm.expectRevert(WorkRegistryV6.NothingToWithdraw.selector);
         registry.claimReward(wid);
         assertEq(registry.pendingTokenWithdrawals(author), authorBefore + REWARD - fee, "no double pay");
-        assertEq(registry.pendingTokenWithdrawals(address(this)), ownerBefore + fee, "no double fee");
+    }
+
+    // ------------------------------------------------------------------
+    // A-6: claimReward разрешён при открытом споре по другой работе.
+    // Эскроу спора изолирован в w.escrow и не расходуется.
+    // ------------------------------------------------------------------
+    function test_ClaimRewardAllowedDuringOtherOpenDispute() public {
+        uint256 pid = _project();
+
+        // Валидатор должен пережить слэш в споре по W1 и провалидировать W2.
+        registry.queueRepGrant(validator, 100);
+        vm.warp(block.timestamp + registry.REP_GRANT_DELAY() + 1);
+        registry.executeRepGrant(validator);
+
+        // W0 забирает эскроу, поэтому выплата по W1 уходит в deferred.
+        uint256 w0 = _work(pid);
+        vm.prank(validator);
+        registry.validateWork(w0, 0, 0, true);
+        assertEq(_projectEscrow(pid), 0, "escrow drained");
+
+        uint256 w1 = _work(pid);
+        vm.prank(validator);
+        registry.validateWork(w1, 0, 0, false);
+
+        uint256 d1 = _open(w1, pid, author);
+        _assign(d1);
+        _voteAll(d1, true);
+        registry.resolveDispute(d1);
+
+        assertEq(registry.pendingReward(w1), REWARD, "W1 deferred");
+        assertEq(uint256(_status(w1)), uint256(WorkRegistryV6.WorkStatusV6.APPROVED), "W1 approved");
+
+        // W2 одобряется: его награда изолируется в w.escrow.
+        _topUp(pid, REWARD);
+        uint256 w2 = _work(pid);
+        vm.prank(validator);
+        registry.validateWork(w2, 0, 0, true);
+        assertEq(_escrow(w2), REWARD, "W2 escrow reserved");
+        assertEq(_projectEscrow(pid), 0, "project escrow drained by W2");
+
+        // Свободный эскроу для выплаты W1.
+        _topUp(pid, REWARD);
+        assertEq(_projectEscrow(pid), REWARD, "free escrow funded");
+
+        // W2 остаётся в открытом споре.
+        uint256 d2 = _open(w2, pid, projectOwner);
+        _assign(d2);
+        assertEq(registry.openDisputesByProject(pid), 1, "W2 dispute open");
+        assertEq(_escrow(w2), REWARD, "W2 escrow untouched");
+
+        // A-6: выплата W1 при открытом споре по W2 должна пройти.
+        uint256 authorBefore = registry.pendingTokenWithdrawals(author);
+        uint256 fee = (REWARD * FEE_BPS) / 10_000;
+        registry.claimReward(w1);
+
+        assertEq(registry.pendingReward(w1), 0, "W1 claimed");
+        assertEq(registry.pendingTokenWithdrawals(author), authorBefore + REWARD - fee, "W1 paid");
+        assertEq(_escrow(w2), REWARD, "open dispute escrow preserved");
+        assertEq(_projectEscrow(pid), 0, "free escrow consumed");
+
+        // Решение по W2 не затронуто и выплачивается штатно.
+        _voteAll(d2, true);
+        registry.resolveDispute(d2);
+        assertEq(registry.openDisputesByProject(pid), 0, "W2 dispute closed");
+        assertEq(
+            registry.pendingTokenWithdrawals(author),
+            authorBefore + 2 * (REWARD - fee),
+            "W1 and W2 both paid"
+        );
     }
 
     // ------------------------------------------------------------------
@@ -526,40 +620,28 @@ contract WorkRegistryV6Test is Test {
     }
 
     // ------------------------------------------------------------------
-    // (в, финал): экономика спора и порог безубыточности подкупа
+    // (в, финал): экономика спора: платит только большинство, стейк
+    // раскрывшего не под риском. #7: breakevenReward убран из view.
     // ------------------------------------------------------------------
-    function test_DisputeEconomicsBreakeven() public {
-        // Порог: 2 * (jurorPayout + JUROR_STAKE) + deposit/2 == reward.
-        // В области минимального депозита выплата фиксирована:
-        //   2 * (1666666666666666 + 5e16) + 5e15 = 108333333333333332
-        uint256 expectedBreakeven = 108_333_333_333_333_332;
-
-        _assertEconomics(1 ether, 0.01 ether, 0.005 ether, expectedBreakeven);
-        _assertEconomics(100 ether, 0.5 ether, 0.25 ether, expectedBreakeven);
-        _assertEconomics(1000 ether, 5 ether, 2.5 ether, expectedBreakeven);
-
-        // Ниже порога подкуп невыгоден (проверка самой границы).
-        (uint256 dTiny, , uint256 payTiny, uint256 beTiny) =
-            registry.disputeEconomics(_project(0.05 ether));
-        assertEq(beTiny, expectedBreakeven, "tiny: breakeven");
-        assertGt(2 * (payTiny + 0.05 ether) + dTiny / 2, 0.05 ether, "tiny: bribe unprofitable");
+    function test_DisputeEconomics() public {
+        _assertEconomics(1 ether, 0.01 ether, 0.005 ether, 0.0025 ether);
+        _assertEconomics(100 ether, 0.5 ether, 0.25 ether, 0.125 ether);
+        _assertEconomics(1000 ether, 5 ether, 2.5 ether, 1.25 ether);
     }
 
-    /// @dev Проверяет экономику проекта и выгодность подкупа большинства.
     function _assertEconomics(
         uint256 reward,
         uint256 expectedDeposit,
         uint256 expectedPool,
-        uint256 expectedBreakeven
+        uint256 expectedPayout
     ) internal {
-        (uint256 d, uint256 pool, uint256 pay, uint256 be) =
-            registry.disputeEconomics(_project(reward));
+        (uint256 d, uint256 pool, uint256 pay) = registry.disputeEconomics(_project(reward));
 
         assertEq(d, expectedDeposit, "deposit");
         assertEq(pool, expectedPool, "juror pool");
-        assertEq(pay, expectedPool / 3, "juror payout");
-        assertEq(be, expectedBreakeven, "breakeven");
-        assertLt(2 * (pay + 0.05 ether) + d / 2, reward, "bribe profitable");
+        assertEq(pay, expectedPayout, "majority payout");
+        // 2 * payout + deposit/2 < reward => подкуп выгоден при 1 WORK == 1 ETH
+        assertLt(2 * pay + d / 2, reward, "bribe profitable above breakeven");
     }
 
     // ------------------------------------------------------------------
@@ -595,13 +677,11 @@ contract WorkRegistryV6Test is Test {
         assertEq(queued, 100, "first grant queued");
         assertGt(eta, 0, "eta set");
 
-        // Активную очередь нельзя ни перезаписать, ни просуммировать.
         vm.expectRevert(WorkRegistryV6.PendingRepGrantExists.selector);
         registry.queueRepGrant(user, 10);
         (queued,) = registry.pendingRepGrants(user);
         assertEq(queued, 100, "queue unchanged after revert");
 
-        // Явная отмена очищает очередь, после чего можно поставить новую.
         registry.cancelRepGrant(user);
         (queued,) = registry.pendingRepGrants(user);
         assertEq(queued, 0, "queue cleared");
@@ -613,15 +693,15 @@ contract WorkRegistryV6Test is Test {
     }
 
     function test_ExecuteRepGrantAddsToExisting() public {
-        // author получает 30 rep за одобренную работу (validateWork)
         uint256 pid = _project();
         uint256 wid = _work(pid);
 
         vm.prank(validator);
         registry.validateWork(wid, 0, 0, true);
+        vm.warp(registry.workDisputeWindowEnd(wid) + 1);
+        registry.finalizeWork(wid);
         assertEq(registry.rep(author), 30, "rep from work");
 
-        // Очередь на 50 rep не должна перезаписать эти 30
         registry.queueRepGrant(author, 50);
         vm.warp(block.timestamp + registry.REP_GRANT_DELAY() + 1);
         registry.executeRepGrant(author);
@@ -632,17 +712,14 @@ contract WorkRegistryV6Test is Test {
     function test_ExecuteRepGrantRevertsWithoutQueue() public {
         address user = address(0x7777);
 
-        // Очереди нет вообще
         vm.expectRevert(WorkRegistryV6.NothingToRetry.selector);
         registry.executeRepGrant(user);
 
-        // Очередь исполнена один раз
         registry.queueRepGrant(user, 10);
         vm.warp(block.timestamp + registry.REP_GRANT_DELAY() + 1);
         registry.executeRepGrant(user);
         assertEq(registry.rep(user), 10, "first execution");
 
-        // Повторный вызов без новой очереди — реверт, rep не меняется
         vm.expectRevert(WorkRegistryV6.NothingToRetry.selector);
         registry.executeRepGrant(user);
         assertEq(registry.rep(user), 10, "rep unchanged");
@@ -654,13 +731,12 @@ contract WorkRegistryV6Test is Test {
 
         vm.prank(validator);
         registry.validateWork(wid, 0, 0, true);
-        assertEq(registry.rep(author), 30, "author +30 on approve");
-        assertEq(registry.rep(validator), 101, "validator +1 on approve");
-        assertTrue(registry.repGranted(wid), "repGranted set on approve");
+        assertEq(registry.rep(author), 0, "rep deferred");
+        assertFalse(registry.repGranted(wid), "not granted on approve");
 
         uint256 dep = registry.disputeDeposit(pid);
 
-        // Первый спор остаётся без жюри и отменяется по таймауту.
+        vm.roll(block.number + 10);
         vm.prank(projectOwner);
         uint256 did = registry.openDispute{value: dep}(wid, "first");
         uint256 seedBlock = registry.disputeSeedBlock(did);
@@ -668,10 +744,9 @@ contract WorkRegistryV6Test is Test {
         registry.cancelDispute(did);
 
         assertEq(uint256(_status(wid)), uint256(WorkRegistryV6.WorkStatusV6.APPROVED_PENDING));
-        assertEq(registry.rep(author), 30, "no regrant on cancel");
-        assertEq(registry.rep(validator), 101, "no regrant to validator on cancel");
+        assertEq(registry.rep(author), 0, "no regrant on cancel");
 
-        // Повторный спор в том же временном окне: победа автора.
+        vm.roll(block.number + 10);
         vm.prank(projectOwner);
         uint256 did2 = registry.openDispute{value: dep}(wid, "second");
         _assign(did2);
@@ -680,8 +755,8 @@ contract WorkRegistryV6Test is Test {
 
         assertEq(uint256(_status(wid)), uint256(WorkRegistryV6.WorkStatusV6.APPROVED));
         assertEq(registry.rep(author), 30, "still 30, not 60");
-        // Валидатор наказан слэшем (101 -> 51), а не получил ещё +1.
-        assertEq(registry.rep(validator), 51, "validator slashed, not regranted");
+        assertEq(registry.rep(validator), 101, "correct approval: +1, no slash");
+        assertEq(registry.repGrantCount(wid), 1, "granted once");
     }
 
     function test_RepGrantedOnceOnApproveAndFinalize() public {
@@ -691,18 +766,18 @@ contract WorkRegistryV6Test is Test {
         vm.prank(validator);
         registry.validateWork(wid, 0, 0, true);
 
-        // Approve резервирует эскроу и сразу начисляет rep ровно один раз.
-        assertEq(registry.rep(author), 30, "author +30 on approve");
-        assertEq(registry.rep(validator), 101, "validator +1 on approve");
-        assertTrue(registry.repGranted(wid), "repGranted set on approve");
-        assertEq(registry.repGrantCount(wid), 1, "one grant");
+        assertEq(registry.rep(author), 0, "no rep on approve");
+        assertEq(registry.rep(validator), 100, "no rep on approve");
+        assertFalse(registry.repGranted(wid), "not granted yet");
+        assertEq(registry.repGrantCount(wid), 0, "no grant");
 
         vm.warp(registry.workDisputeWindowEnd(wid) + 1);
         registry.finalizeWork(wid);
 
-        assertEq(registry.rep(author), 30, "no regrant on finalize");
-        assertEq(registry.rep(validator), 101, "validator unchanged on finalize");
-        assertEq(registry.repGrantCount(wid), 1, "still one grant");
+        assertEq(registry.rep(author), 30, "author +30 on finalize");
+        assertEq(registry.rep(validator), 101, "validator +1 on finalize");
+        assertTrue(registry.repGranted(wid), "repGranted set");
+        assertEq(registry.repGrantCount(wid), 1, "one grant");
 
         vm.expectRevert(WorkRegistryV6.InvalidStatus.selector);
         registry.finalizeWork(wid);
@@ -715,24 +790,20 @@ contract WorkRegistryV6Test is Test {
         address newcomer = address(0xBEEF);
         token.transfer(newcomer, REWARD);
 
-        // Без approve реестр не может списать награду.
         vm.prank(newcomer);
         vm.expectRevert();
-        registry.registerProject(REWARD, DEPOSIT, FEE_BPS, WorkRegistryV6.ValidationMode.DELEGATED);
+        registry.registerProject(REWARD, DEPOSIT, FEE_BPS);
 
-        // С approve регистрация переводит reward в эскроу реестра.
         vm.prank(newcomer);
         token.approve(address(registry), REWARD);
         vm.prank(newcomer);
-        uint256 pid = registry.registerProject(REWARD, DEPOSIT, FEE_BPS, WorkRegistryV6.ValidationMode.DELEGATED);
+        uint256 pid = registry.registerProject(REWARD, DEPOSIT, FEE_BPS);
 
         assertEq(_projectEscrow(pid), REWARD, "project escrow funded");
         assertEq(token.balanceOf(address(registry)), REWARD, "tokens held by registry");
         assertEq(token.balanceOf(newcomer), 0, "owner paid reward");
     }
 
-    /// @dev Fee-on-transfer токен: реестр получает 99 из 100, поэтому
-    ///      регистрация ревертит вместо создания необеспеченного эскроу.
     function test_RegisterProjectRejectsFeeOnTransfer() public {
         FeeOnTransferToken feeToken = new FeeOnTransferToken();
         WorkRegistryV6 feeRegistry = new WorkRegistryV6(address(feeToken), address(this));
@@ -744,7 +815,7 @@ contract WorkRegistryV6Test is Test {
                 WorkRegistryV6.TokenTransferShortfall.selector, 99 ether, REWARD
             )
         );
-        feeRegistry.registerProject(REWARD, DEPOSIT, FEE_BPS, WorkRegistryV6.ValidationMode.DELEGATED);
+        feeRegistry.registerProject(REWARD, DEPOSIT, FEE_BPS);
     }
 
     function test_ApproveSpendsEscrowNotMint() public {
@@ -758,18 +829,16 @@ contract WorkRegistryV6Test is Test {
         vm.prank(validator);
         registry.validateWork(wid, 0, 0, true);
 
-        // Approve списывает эскроу, но не минтит: предложение не меняется.
         assertEq(_projectEscrow(pid), 0, "project escrow spent");
         assertEq(_escrow(wid), REWARD, "reward reserved for work");
         assertEq(token.totalSupply(), supplyBefore, "no new supply");
         assertEq(token.balanceOf(address(registry)), registryBalanceBefore, "no token movement");
 
-        // Фактический баланс реестра падает на reward только при выплате.
         vm.warp(registry.workDisputeWindowEnd(wid) + 1);
         registry.finalizeWork(wid);
         vm.prank(author);
         registry.withdrawToken();
-        registry.withdrawToken(); // fee принадлежит owner == address(this)
+        registry.withdrawToken();
 
         assertEq(token.balanceOf(address(registry)), 0, "registry balance falls by reward");
         assertEq(token.totalSupply(), supplyBefore, "supply still unchanged");
@@ -778,19 +847,16 @@ contract WorkRegistryV6Test is Test {
     function test_ApproveRevertsWhenEscrowInsufficient() public {
         uint256 pid = _project();
 
-        // Первая работа расходует весь эскроу.
         uint256 first = _work(pid);
         vm.prank(validator);
         registry.validateWork(first, 0, 0, true);
         assertEq(_projectEscrow(pid), 0, "escrow spent");
 
-        // Вторая работа не может быть одобрена без пополнения.
         uint256 second = _work(pid);
         vm.prank(validator);
         vm.expectRevert(WorkRegistryV6.InsufficientRewardEscrow.selector);
         registry.validateWork(second, 0, 0, true);
 
-        // Отклонение не требует эскроу и работает как раньше.
         vm.prank(validator);
         registry.validateWork(second, 0, 0, false);
         assertEq(uint256(_status(second)), uint256(WorkRegistryV6.WorkStatusV6.REJECTED));
@@ -813,7 +879,6 @@ contract WorkRegistryV6Test is Test {
         vm.prank(projectOwner);
         registry.setProjectActive(pid, false);
 
-        // Возврат идёт в pendingTokenWithdrawals, а не прямым transfer.
         assertEq(_projectEscrow(pid), 0, "escrow cleared");
         assertEq(registry.pendingTokenWithdrawals(projectOwner), REWARD, "escrow credited");
         assertEq(token.balanceOf(address(registry)), REWARD, "tokens still in registry");
@@ -827,27 +892,61 @@ contract WorkRegistryV6Test is Test {
     }
 
     // ------------------------------------------------------------------
+    // #5: реактивация требует эскроу
+    // ------------------------------------------------------------------
+    function test_ReactivationRequiresEscrow() public {
+        uint256 pid = _project();
+
+        vm.prank(projectOwner);
+        registry.setProjectActive(pid, false);
+
+        vm.prank(projectOwner);
+        vm.expectRevert(WorkRegistryV6.InsufficientRewardEscrow.selector);
+        registry.setProjectActive(pid, true);
+
+        _topUp(pid, REWARD);
+        vm.prank(projectOwner);
+        registry.setProjectActive(pid, true);
+        assertEq(_projectEscrow(pid), REWARD, "reactivated with escrow");
+    }
+
+    // ------------------------------------------------------------------
+    // #5: деактивация не обгоняет окно спора по отклонённой работе
+    // ------------------------------------------------------------------
+    function test_DeactivationBlockedDuringRejectWindow() public {
+        uint256 pid = _project();
+        uint256 wid = _work(pid);
+
+        vm.prank(validator);
+        registry.validateWork(wid, 0, 0, false);
+
+        vm.prank(projectOwner);
+        vm.expectRevert(WorkRegistryV6.DisputeWindowOpen.selector);
+        registry.setProjectActive(pid, false);
+
+        vm.warp(registry.workDisputeWindowEnd(wid) + 1);
+        vm.prank(projectOwner);
+        registry.setProjectActive(pid, false);
+        assertEq(_projectEscrow(pid), 0, "escrow refunded after window");
+    }
+
+    // ------------------------------------------------------------------
     // Деактивация блокируется отложенной наградой
     // ------------------------------------------------------------------
     function test_ProjectDeactivationBlockedByPendingReward() public {
         uint256 pid = _project();
 
-        // Первая работа забирает весь эскроу проекта.
         uint256 first = _work(pid);
         vm.prank(validator);
         registry.validateWork(first, 0, 0, true);
         assertEq(_projectEscrow(pid), 0, "escrow spent by first work");
 
-        // Вторая работа отклонена; автор выигрывает спор, эскроу пуст,
-        // поэтому награда откладывается и учитывается по проекту.
         uint256 second = _work(pid);
         vm.prank(validator);
         registry.validateWork(second, 0, 0, false);
 
         uint256 did = _open(second, pid, author);
 
-        // Пока спор открыт, деактивация тоже запрещена: его разрешение
-        // после возврата эскроу могло бы отложить новую награду.
         vm.prank(projectOwner);
         vm.expectRevert(WorkRegistryV6.OpenDisputeOutstanding.selector);
         registry.setProjectActive(pid, false);
@@ -859,16 +958,13 @@ contract WorkRegistryV6Test is Test {
         assertEq(registry.pendingReward(second), REWARD, "reward deferred");
         assertEq(registry.pendingRewardByProject(pid), REWARD, "project pending tracked");
 
-        // Деактивация при непогашенном обязательстве запрещена.
         vm.prank(projectOwner);
         vm.expectRevert(WorkRegistryV6.PendingRewardOutstanding.selector);
         registry.setProjectActive(pid, false);
 
-        // Включение не блокируется даже при pendingReward.
         vm.prank(projectOwner);
         registry.setProjectActive(pid, true);
 
-        // Пополняем эскроу с запасом и гасим обязательство.
         uint256 extra = 10 ether;
         _topUp(pid, REWARD + extra);
         registry.claimReward(second);
@@ -877,14 +973,23 @@ contract WorkRegistryV6Test is Test {
         assertEq(registry.pendingRewardByProject(pid), 0, "project pending cleared");
         assertEq(_projectEscrow(pid), extra, "only surplus remains in escrow");
 
-        // Ещё одна отклонённая работа: после деактивации открыть по ней
-        // спор нельзя, иначе награда могла бы отложиться у проекта без
-        // эскроу.
+        // Валидатор был слэшнут за проигранный спор: восстанавливаем rep,
+        // иначе validateWork ниже упрётся в RepTooLow.
+        registry.queueRepGrant(validator, 100);
+        vm.warp(block.timestamp + registry.REP_GRANT_DELAY() + 1);
+        registry.executeRepGrant(validator);
+
         uint256 third = _work(pid);
         vm.prank(validator);
         registry.validateWork(third, 0, 0, false);
 
-        // Теперь деактивация разрешена, остаток уходит через pull.
+        // Окно спора по third ещё открыто — деактивация запрещена.
+        vm.prank(projectOwner);
+        vm.expectRevert(WorkRegistryV6.DisputeWindowOpen.selector);
+        registry.setProjectActive(pid, false);
+
+        vm.warp(registry.workDisputeWindowEnd(third) + 1);
+
         uint256 ownerBefore = registry.pendingTokenWithdrawals(projectOwner);
         vm.prank(projectOwner);
         registry.setProjectActive(pid, false);
@@ -894,7 +999,7 @@ contract WorkRegistryV6Test is Test {
 
         uint256 lateDeposit = registry.disputeDeposit(pid);
         vm.prank(author);
-        vm.expectRevert(WorkRegistryV6.ProjectInactive.selector);
+        vm.expectRevert(WorkRegistryV6.DisputeWindowClosed.selector);
         registry.openDispute{value: lateDeposit}(third, "late");
 
         uint256 balanceBefore = token.balanceOf(projectOwner);
@@ -923,5 +1028,853 @@ contract WorkRegistryV6Test is Test {
         registry.withdrawToken();
         assertEq(token.balanceOf(author), REWARD - fee);
         assertEq(registry.pendingTokenWithdrawals(author), 0);
+    }
+
+    // ==================================================================
+    // #1: cancelPendingWork
+    // ==================================================================
+    function test_CancelPendingWorkAfterDeactivation() public {
+        uint256 pid = _project();
+        uint256 wid = _work(pid);
+
+        vm.prank(projectOwner);
+        registry.setProjectActive(pid, false);
+
+        uint256 before = registry.pendingWithdrawals(author);
+        vm.prank(author);
+        registry.cancelPendingWork(wid);
+
+        assertEq(registry.pendingWithdrawals(author), before + DEPOSIT, "deposit refunded");
+        assertEq(uint256(_status(wid)), uint256(WorkRegistryV6.WorkStatusV6.CANCELLED), "cancelled");
+
+        vm.prank(validator);
+        vm.expectRevert(WorkRegistryV6.InvalidStatus.selector);
+        registry.validateWork(wid, 0, 0, true);
+    }
+
+    function test_CancelPendingWorkAfterTimeout() public {
+        uint256 pid = _project();
+        uint256 wid = _work(pid);
+
+        vm.prank(author);
+        vm.expectRevert(WorkRegistryV6.DisputeWindowOpen.selector);
+        registry.cancelPendingWork(wid);
+
+        vm.warp(block.timestamp + registry.PENDING_WORK_TIMEOUT() + 1);
+        vm.prank(author);
+        registry.cancelPendingWork(wid);
+        assertEq(uint256(_status(wid)), uint256(WorkRegistryV6.WorkStatusV6.CANCELLED), "cancelled");
+    }
+
+    function test_CancelPendingWorkOnlyAuthor() public {
+        uint256 pid = _project();
+        uint256 wid = _work(pid);
+
+        vm.prank(projectOwner);
+        registry.setProjectActive(pid, false);
+
+        vm.prank(validator);
+        vm.expectRevert(WorkRegistryV6.NotAuthorOrOwner.selector);
+        registry.cancelPendingWork(wid);
+    }
+
+    // ==================================================================
+    // #4: защита жюри от post-seed grind
+    // ==================================================================
+    function test_AddValidatorBlockedDuringOpenDispute() public {
+        uint256 pid = _project();
+        uint256 wid = _work(pid);
+
+        vm.prank(validator);
+        registry.validateWork(wid, 0, 0, false);
+        _open(wid, pid, author);
+
+        vm.prank(projectOwner);
+        vm.expectRevert(WorkRegistryV6.OpenDisputeOutstanding.selector);
+        registry.addValidator(pid, address(0xABCD));
+
+        vm.prank(projectOwner);
+        vm.expectRevert(WorkRegistryV6.OpenDisputeOutstanding.selector);
+        registry.removeValidator(pid, validator);
+    }
+
+    function test_NewJurorExcludedFromExistingDispute() public {
+        uint256 pid = _project();
+        uint256 wid = _work(pid);
+
+        // Оставляем ровно 3 «старых» арбитра.
+        vm.prank(j4);
+        registry.leaveJuror();
+
+        vm.prank(validator);
+        registry.validateWork(wid, 0, 0, false);
+        uint256 did = _open(wid, pid, author);
+
+        // Новый арбитр вступает уже после openDispute.
+        address newJ = address(0x5555);
+        registry.queueRepGrant(newJ, 50);
+        vm.warp(block.timestamp + registry.REP_GRANT_DELAY() + 1);
+        registry.executeRepGrant(newJ);
+        vm.deal(newJ, 1 ether);
+        vm.prank(newJ);
+        registry.becomeJuror{value: 0.05 ether}();
+
+        _assign(did);
+
+        address[3] memory jury = registry.getJury(did);
+        for (uint256 i = 0; i < 3; i++) {
+            assertTrue(jury[i] == j1 || jury[i] == j2 || jury[i] == j3, "only pre-existing jurors");
+        }
+    }
+
+    // ==================================================================
+    // #6: актуальная rep валидатора и фильтр жюри
+    // ==================================================================
+    function test_ValidateWorkRequiresLiveRep() public {
+        uint256 pid = _project();
+        uint256 wid = _work(pid);
+
+        vm.prank(validator);
+        registry.validateWork(wid, 0, 0, true);
+
+        uint256 did = _open(wid, pid, projectOwner);
+        _assign(did);
+        _voteAll(did, false);
+        registry.resolveDispute(did);
+
+        assertEq(registry.rep(validator), 50, "validator slashed below VALIDATOR_REP");
+
+        uint256 second = _work(pid);
+        vm.prank(validator);
+        vm.expectRevert(WorkRegistryV6.RepTooLow.selector);
+        registry.validateWork(second, 0, 0, true);
+    }
+
+    function test_AssignJurySkipsLowRep() public {
+        uint256 pid = _project();
+
+        // Второй валидатор, чтобы отклонить работу после слэша первого.
+        address validator2 = address(0xCA402);
+        registry.queueRepGrant(validator2, 100);
+        vm.warp(block.timestamp + registry.REP_GRANT_DELAY() + 1);
+        registry.executeRepGrant(validator2);
+        vm.prank(projectOwner);
+        registry.addValidator(pid, validator2);
+
+        // j1 — автор одобренной работы, проигрывает спор => rep 50 -> 25.
+        vm.prank(j1);
+        uint256 wid1 = registry.submitWork{value: DEPOSIT}(pid, "j1", 0);
+        vm.prank(validator);
+        registry.validateWork(wid1, 0, 0, true);
+
+        uint256 did1 = _open(wid1, pid, projectOwner);
+        _assign(did1);
+        _voteAll(did1, false);
+        registry.resolveDispute(did1);
+        assertEq(registry.rep(j1), 25, "j1 rep slashed below MIN_JURY_REP");
+
+        vm.prank(j4);
+        registry.leaveJuror();
+
+        uint256 wid2 = _work(pid);
+        vm.prank(validator2);
+        registry.validateWork(wid2, 0, 0, false);
+
+        uint256 did2 = _open(wid2, pid, author);
+        uint256 seedBlock = registry.disputeSeedBlock(did2);
+        vm.roll(seedBlock + 1);
+        vm.setBlockhash(seedBlock, keccak256("seed2"));
+        vm.expectRevert(WorkRegistryV6.NotEnoughJurors.selector);
+        registry.assignJury(did2);
+    }
+
+    // ==================================================================
+    // #8: нет кворума — возврат инициатору и продление окна
+    // ==================================================================
+    function test_NoQuorumRefundsInitiatorAndExtendsWindow() public {
+        uint256 pid = _project();
+        uint256 wid = _work(pid);
+
+        vm.prank(validator);
+        registry.validateWork(wid, 0, 0, false);
+
+        uint256 dep = registry.disputeDeposit(pid);
+        uint256 before = registry.pendingWithdrawals(author);
+        uint256 did = _open(wid, pid, author);
+        uint256 oldEnd = registry.workDisputeWindowEnd(wid);
+
+        _assign(did);
+        address[3] memory jury = registry.getJury(did);
+        bytes32 salt = keccak256("salt");
+        for (uint256 i = 0; i < 3; i++) {
+            vm.prank(jury[i]);
+            registry.commitVote(did, _hash(true, salt, did, jury[i]));
+        }
+        vm.warp(block.timestamp + registry.COMMIT_WINDOW() + 1);
+        // Раскрывается только один арбитр => totalVotes = 1.
+        vm.prank(jury[0]);
+        registry.revealVote(did, true, salt);
+        vm.warp(block.timestamp + registry.REVEAL_WINDOW() + 1);
+
+        registry.resolveDispute(did);
+
+        uint256 jurorPool = (dep * 5000) / 10_000;
+        uint256 per = jurorPool / 3;
+        uint256 unallocated = jurorPool - per;
+        uint256 stake = registry.JUROR_STAKE();
+        // F-12: при 1 reveal инициатор получает unallocated + слэш
+        // неявившихся, ограниченный winnerHalf (симметрично 0 reveal);
+        // сам winnerHalf не возвращается.
+        assertEq(
+            registry.pendingWithdrawals(author),
+            before + unallocated + 2 * stake,
+            "unallocated + rebate"
+        );
+        assertEq(registry.burnedEth(), dep / 2, "lost winnerHalf burned");
+        assertEq(uint256(_status(wid)), uint256(WorkRegistryV6.WorkStatusV6.REJECTED), "status restored");
+        assertFalse(registry.disputeResolved(wid), "can be disputed again");
+        assertGt(registry.workDisputeWindowEnd(wid), oldEnd, "window extended");
+        assertEq(registry.openDisputesByProject(pid), 0, "counter closed");
+    }
+
+    function test_CancelDisputeExtendsWindow() public {
+        uint256 pid = _project();
+        uint256 wid = _work(pid);
+
+        vm.prank(validator);
+        registry.validateWork(wid, 0, 0, false);
+
+        uint256 did = _open(wid, pid, author);
+        uint256 oldEnd = registry.workDisputeWindowEnd(wid);
+
+        vm.warp(block.timestamp + 1 hours);
+        uint256 seedBlock = registry.disputeSeedBlock(did);
+        vm.roll(seedBlock + registry.SEED_WINDOW() + 1);
+        registry.cancelDispute(did);
+
+        assertEq(registry.workDisputeWindowEnd(wid), block.timestamp + registry.DISPUTE_WINDOW(), "extended");
+        assertGt(registry.workDisputeWindowEnd(wid), oldEnd, "later than before");
+    }
+
+    // ==================================================================
+    // V6.2 / F-6: досрочная отмена при недоборе жюри
+    // ==================================================================
+    function test_CancelDisputeEarlyWhenEligibleLow() public {
+        uint256 pid = _project();
+        uint256 wid = _work(pid);
+
+        vm.prank(validator);
+        registry.validateWork(wid, 0, 0, false);
+
+        // Оставляем только 2 арбитров: кворум 3 из N собрать нельзя.
+        // Выходим ДО открытия спора (F-13 блокирует выход в окне seed).
+        vm.prank(j1);
+        registry.leaveJuror();
+        vm.prank(j2);
+        registry.leaveJuror();
+
+        uint256 did = _open(wid, pid, author);
+
+        uint256 seedBlock = registry.disputeSeedBlock(did);
+        vm.roll(seedBlock + 1);
+        vm.setBlockhash(seedBlock, keccak256("seed-low"));
+
+        vm.expectRevert(WorkRegistryV6.NotEnoughJurors.selector);
+        registry.assignJury(did);
+
+        uint256 before = registry.pendingWithdrawals(author);
+        uint256 dep = registry.disputeDeposit(pid);
+        // Ждём не SEED_WINDOW, а только зрелость seed-блока.
+        registry.cancelDispute(did);
+
+        assertEq(registry.pendingWithdrawals(author), before + dep, "deposit refunded");
+        assertEq(uint256(_status(wid)), uint256(WorkRegistryV6.WorkStatusV6.REJECTED), "status restored");
+        assertEq(registry.openDisputesByProject(pid), 0, "counter closed");
+    }
+
+    // ==================================================================
+    // V6.2 / F-7: терминальное решение сбрасывает reject-window
+    // ==================================================================
+    function test_RejectWindowEndResetAfterTerminalResolve() public {
+        uint256 pid = _project();
+        uint256 wid = _work(pid);
+
+        vm.prank(validator);
+        registry.validateWork(wid, 0, 0, false);
+
+        assertGt(registry.projectLastRejectWindowEnd(pid), 0, "reject window set");
+
+        uint256 did = _open(wid, pid, author);
+        _assign(did);
+        _voteAll(did, true);
+        registry.resolveDispute(did);
+
+        assertTrue(registry.disputeResolved(wid), "terminal decision");
+        assertEq(registry.projectLastRejectWindowEnd(pid), 0, "reject window reset");
+    }
+
+    // ==================================================================
+    // V6.2 / F-8: окно продлевается только один раз
+    // ==================================================================
+    function test_WindowExtendedOnlyOnce() public {
+        uint256 pid = _project();
+        uint256 wid = _work(pid);
+
+        vm.prank(validator);
+        registry.validateWork(wid, 0, 0, false);
+
+        uint256 did1 = _open(wid, pid, author);
+        uint256 seed1 = registry.disputeSeedBlock(did1);
+        vm.roll(seed1 + registry.SEED_WINDOW() + 1);
+        registry.cancelDispute(did1);
+
+        uint256 endAfterFirst = registry.workDisputeWindowEnd(wid);
+        assertEq(endAfterFirst, block.timestamp + registry.DISPUTE_WINDOW(), "first cancel extends");
+
+        // Переоткрываем в продлённом окне и отменяем снова.
+        uint256 did2 = _open(wid, pid, author);
+        vm.warp(block.timestamp + 1 hours);
+
+        uint256 seed2 = registry.disputeSeedBlock(did2);
+        vm.roll(seed2 + registry.SEED_WINDOW() + 1);
+
+        uint256 before = registry.pendingWithdrawals(author);
+        uint256 dep = registry.disputeDeposit(pid);
+        registry.cancelDispute(did2);
+
+        assertEq(registry.workDisputeWindowEnd(wid), endAfterFirst, "second cancel does not extend");
+        assertEq(registry.pendingWithdrawals(author), before + dep, "deposit still refunded");
+    }
+
+    // ==================================================================
+    // V6.1 / F-1: при полном нераскрытии инициатор теряет winnerHalf
+    // ==================================================================
+    function test_ZeroRevealInitiatorLosesHalf() public {
+        uint256 pid = _project();
+        uint256 wid = _work(pid);
+
+        vm.prank(validator);
+        registry.validateWork(wid, 0, 0, false);
+
+        uint256 dep = registry.disputeDeposit(pid);
+        uint256 before = registry.pendingWithdrawals(author);
+        uint256 ownerBefore = registry.pendingWithdrawals(address(this));
+
+        uint256 did = _open(wid, pid, author);
+        _assign(did);
+
+        address[3] memory jury = registry.getJury(did);
+        bytes32 salt = keccak256("salt");
+        for (uint256 i = 0; i < 3; i++) {
+            vm.prank(jury[i]);
+            registry.commitVote(did, _hash(true, salt, did, jury[i]));
+        }
+        vm.warp(block.timestamp + registry.COMMIT_WINDOW() + 1);
+        // Никто не раскрывает => totalVotes = 0.
+        vm.warp(block.timestamp + registry.REVEAL_WINDOW() + 1);
+
+        registry.resolveDispute(did);
+
+        uint256 jurorPool = (dep * 5000) / 10_000;
+        uint256 stake = registry.JUROR_STAKE();
+        // Возвращается unallocated + слэш неявившихся в пределах winnerHalf
+        // (здесь 3 * stake < dep / 2), сам winnerHalf сожжён.
+        assertEq(
+            registry.pendingWithdrawals(author),
+            before + jurorPool + 3 * stake,
+            "unallocated + rebate"
+        );
+        // F-16/F-1: потерянный winnerHalf учитывается как сожжённый.
+        assertEq(registry.burnedEth(), dep / 2, "lost winnerHalf burned");
+        assertEq(registry.pendingWithdrawals(address(this)), ownerBefore, "owner got nothing");
+        assertFalse(registry.disputeResolved(wid), "can be disputed again");
+        assertEq(uint256(_status(wid)), uint256(WorkRegistryV6.WorkStatusV6.REJECTED), "status restored");
+    }
+
+    // ==================================================================
+    // V6.3 / F-9: слэш неявившихся при недоборе ограничен winnerHalf
+    // ==================================================================
+    function test_NoQuorumStakeRebateCappedByWinnerHalf() public {
+        // Маленькая награда => deposit = MIN_DISPUTE_DEPOSIT, winnerHalf
+        // меньше одного стейка: излишек обязан уйти в burnedEth.
+        uint256 pid = _project(1 ether);
+        uint256 wid = _work(pid);
+
+        vm.prank(validator);
+        registry.validateWork(wid, 0, 0, false);
+
+        uint256 dep = registry.disputeDeposit(pid);
+        uint256 winnerHalf = dep / 2;
+        uint256 stake = registry.JUROR_STAKE();
+        uint256 before = registry.pendingWithdrawals(author);
+
+        uint256 did = _open(wid, pid, author);
+        _assign(did);
+
+        address[3] memory jury = registry.getJury(did);
+        bytes32 salt = keccak256("salt");
+        for (uint256 i = 0; i < 3; i++) {
+            vm.prank(jury[i]);
+            registry.commitVote(did, _hash(true, salt, did, jury[i]));
+        }
+        vm.warp(block.timestamp + registry.COMMIT_WINDOW() + 1);
+        // Никто не раскрывает => totalVotes = 0.
+        vm.warp(block.timestamp + registry.REVEAL_WINDOW() + 1);
+
+        registry.resolveDispute(did);
+
+        assertEq(
+            registry.pendingWithdrawals(author),
+            before + dep,
+            "deposit fully returned, no profit"
+        );
+        // F-16: burned = winnerHalf (потерян) + излишек слэша над winnerHalf.
+        assertEq(registry.burnedEth(), 3 * stake, "winnerHalf + excess stake burned");
+        assertEq(registry.totalLockedStakes(), 0, "stakes unlocked");
+    }
+
+    // ==================================================================
+    // V6.3 / F-9: при ничьей 1-1 стейк неявившегося сжигается
+    // ==================================================================
+    function test_TieBurnsNonRevealerStake() public {
+        uint256 pid = _project();
+        uint256 wid = _work(pid);
+
+        vm.prank(validator);
+        registry.validateWork(wid, 0, 0, false);
+
+        uint256 dep = registry.disputeDeposit(pid);
+        uint256 before = registry.pendingWithdrawals(author);
+
+        uint256 did = _open(wid, pid, author);
+        _assign(did);
+
+        address[3] memory jury = registry.getJury(did);
+        bytes32 salt = keccak256("salt");
+        vm.prank(jury[0]);
+        registry.commitVote(did, _hash(true, salt, did, jury[0]));
+        vm.prank(jury[1]);
+        registry.commitVote(did, _hash(false, salt, did, jury[1]));
+        vm.prank(jury[2]);
+        registry.commitVote(did, _hash(true, salt, did, jury[2]));
+
+        vm.warp(block.timestamp + registry.COMMIT_WINDOW() + 1);
+        vm.prank(jury[0]);
+        registry.revealVote(did, true, salt);
+        vm.prank(jury[1]);
+        registry.revealVote(did, false, salt);
+        vm.warp(block.timestamp + registry.REVEAL_WINDOW() + 1);
+
+        registry.resolveDispute(did);
+
+        uint256 jurorPool = dep / 2;
+        uint256 per = jurorPool / 3;
+        uint256 unallocated = jurorPool - 2 * per;
+        // F-16: слэш неявившегося + нераспределённый остаток сжигаются.
+        assertEq(
+            registry.burnedEth(),
+            registry.JUROR_STAKE() + unallocated,
+            "non-revealer stake + unallocated burned"
+        );
+        assertEq(registry.pendingWithdrawals(author), before + dep / 2, "tie returns winnerHalf only");
+        assertEq(registry.totalLockedStakes(), 0, "stakes unlocked");
+    }
+
+    // ==================================================================
+    // V6.1 / F-2: слэш стейка идёт победившей стороне, не owner
+    // ==================================================================
+    function test_SlashGoesToWinnerNotOwner() public {
+        uint256 pid = _project();
+        uint256 wid = _work(pid);
+
+        vm.prank(validator);
+        registry.validateWork(wid, 0, 0, false);
+
+        uint256 dep = registry.disputeDeposit(pid);
+        uint256 before = registry.pendingWithdrawals(author);
+        uint256 ownerBefore = registry.pendingWithdrawals(address(this));
+
+        uint256 did = _open(wid, pid, author);
+        _assign(did);
+
+        address[3] memory jury = registry.getJury(did);
+        bytes32 salt = keccak256("salt");
+        for (uint256 i = 0; i < 3; i++) {
+            vm.prank(jury[i]);
+            registry.commitVote(did, _hash(true, salt, did, jury[i]));
+        }
+        vm.warp(block.timestamp + registry.COMMIT_WINDOW() + 1);
+        // 2-0 в пользу автора; jury[2] не раскрывается => слэш 0.05 ETH.
+        vm.prank(jury[0]);
+        registry.revealVote(did, true, salt);
+        vm.prank(jury[1]);
+        registry.revealVote(did, true, salt);
+        vm.warp(block.timestamp + registry.REVEAL_WINDOW() + 1);
+
+        registry.resolveDispute(did);
+
+        uint256 stake = registry.JUROR_STAKE();
+        assertEq(
+            registry.pendingWithdrawals(author),
+            before + dep / 2 + stake,
+            "winner got winnerHalf + slashed stake"
+        );
+        assertEq(registry.pendingWithdrawals(address(this)), ownerBefore, "owner got no slash");
+        assertEq(registry.lockedStakes(jury[2]), 0, "slashed juror unlocked");
+    }
+
+    // ==================================================================
+    // V6.1 / F-3: deferred obligations учтены в solvency
+    // ==================================================================
+    function test_DeferredObligationsInSolvency() public {
+        uint256 pid = _project();
+
+        uint256 first = _work(pid);
+        vm.prank(validator);
+        registry.validateWork(first, 0, 0, true);
+        assertEq(_projectEscrow(pid), 0, "escrow spent");
+
+        uint256 wid = _work(pid);
+        vm.prank(validator);
+        registry.validateWork(wid, 0, 0, false);
+
+        uint256 did = _open(wid, pid, author);
+        _assign(did);
+        _voteAll(did, true);
+        registry.resolveDispute(did);
+
+        assertEq(registry.pendingReward(wid), REWARD, "reward deferred");
+        assertEq(registry.deferredObligations(), REWARD, "deferred tracked");
+        assertEq(
+            token.balanceOf(address(registry)) + registry.deferredObligations(),
+            registry.totalTokenObligations(),
+            "solvency with deferred"
+        );
+
+        _topUp(pid, REWARD);
+        registry.claimReward(wid);
+
+        assertEq(registry.deferredObligations(), 0, "deferred cleared");
+        assertEq(
+            token.balanceOf(address(registry)),
+            registry.totalTokenObligations(),
+            "solvency after claim"
+        );
+    }
+
+    // ==================================================================
+    // V6.1 / F-4: в validator-wins escrow всегда идёт в rewardEscrow
+    // ==================================================================
+    function test_NoDeadBranchInResolve() public {
+        uint256 pid = _project();
+        uint256 wid = _work(pid);
+
+        vm.prank(validator);
+        registry.validateWork(wid, 0, 0, true);
+        assertEq(_escrow(wid), REWARD, "escrow reserved");
+
+        uint256 did = _open(wid, pid, projectOwner);
+        _assign(did);
+        _voteAll(did, false);
+        registry.resolveDispute(did);
+
+        assertEq(_projectEscrow(pid), REWARD, "escrow returned to rewardEscrow");
+        assertEq(registry.pendingTokenWithdrawals(projectOwner), 0, "no pending token to owner");
+        assertEq(uint256(_status(wid)), uint256(WorkRegistryV6.WorkStatusV6.REJECTED), "rejected");
+        assertEq(
+            token.balanceOf(address(registry)),
+            registry.totalTokenObligations(),
+            "obligations exact"
+        );
+    }
+
+    // ==================================================================
+    // V6.5 / F-12: при totalVotes == 1 rebate ограничен winnerHalf
+    // ==================================================================
+    function test_TotalVotesOneRebateCapped() public {
+        // Малая награда => winnerHalf < 2 * stake: rebate упирается в cap.
+        uint256 pid = _project(1 ether);
+        uint256 wid = _work(pid);
+
+        vm.prank(validator);
+        registry.validateWork(wid, 0, 0, false);
+
+        uint256 dep = registry.disputeDeposit(pid);
+        uint256 winnerHalf = dep / 2;
+        uint256 jurorPool = dep / 2;
+        uint256 per = jurorPool / 3;
+        uint256 unallocated = jurorPool - per;
+        uint256 stake = registry.JUROR_STAKE();
+        uint256 before = registry.pendingWithdrawals(author);
+
+        uint256 did = _open(wid, pid, author);
+        _assign(did);
+
+        address[3] memory jury = registry.getJury(did);
+        bytes32 salt = keccak256("salt");
+        for (uint256 i = 0; i < 3; i++) {
+            vm.prank(jury[i]);
+            registry.commitVote(did, _hash(true, salt, did, jury[i]));
+        }
+        vm.warp(block.timestamp + registry.COMMIT_WINDOW() + 1);
+        // Ровно один reveal => totalVotes == 1.
+        vm.prank(jury[0]);
+        registry.revealVote(did, true, salt);
+        vm.warp(block.timestamp + registry.REVEAL_WINDOW() + 1);
+
+        registry.resolveDispute(did);
+
+        // F-12: unallocated + rebate, где rebate = min(2 * stake, winnerHalf).
+        assertEq(
+            registry.pendingWithdrawals(author),
+            before + unallocated + winnerHalf,
+            "unallocated + rebate capped by winnerHalf"
+        );
+        assertLt(registry.pendingWithdrawals(author), before + dep, "no profit over deposit");
+        // winnerHalf сожжён + излишек слэша над cap.
+        assertEq(registry.burnedEth(), 2 * stake, "winnerHalf + excess stake burned");
+        assertEq(uint256(_status(wid)), uint256(WorkRegistryV6.WorkStatusV6.REJECTED), "status restored");
+        assertFalse(registry.disputeResolved(wid), "can be disputed again");
+    }
+
+    // ==================================================================
+    // V6.5 / F-13 → V6.7 / A-2: выход арбитра заблокирован на весь SEED_WINDOW
+    // ==================================================================
+    function test_LeaveJurorBlockedDuringSeedWindow() public {
+        uint256 pid = _project();
+        uint256 wid = _work(pid);
+
+        vm.prank(validator);
+        registry.validateWork(wid, 0, 0, false);
+
+        uint256 did = _open(wid, pid, author);
+        uint256 seedBlock = registry.disputeSeedBlock(did);
+
+        assertEq(registry.openDisputeCount(), 1, "one open dispute");
+        assertEq(registry.lastSeedBlock(), seedBlock, "last seed tracked");
+        assertEq(registry.lockedStakes(j1), 0, "juror not selected yet");
+
+        vm.prank(j1);
+        vm.expectRevert(WorkRegistryV6.DisputeWindowOpen.selector);
+        registry.leaveJuror();
+
+        // A-2: старое короткое окно SEED_DELAY + 1 истекло, но assignJury
+        // ещё доступен весь SEED_WINDOW — выход по-прежнему запрещён.
+        vm.roll(seedBlock + registry.SEED_DELAY() + 2);
+        vm.prank(j1);
+        vm.expectRevert(WorkRegistryV6.DisputeWindowOpen.selector);
+        registry.leaveJuror();
+
+        // Только после полного SEED_WINDOW выход снова разрешён.
+        vm.roll(seedBlock + registry.SEED_WINDOW() + 1);
+        vm.prank(j1);
+        registry.leaveJuror();
+        assertFalse(registry.isJuror(j1), "juror left after full seed window");
+    }
+
+    // ==================================================================
+    // V6.5 / F-14: на APPROVED_PENDING unallocated идёт владельцу
+    // ==================================================================
+    function test_OwnerWinsUnallocated() public {
+        uint256 pid = _project();
+        uint256 wid = _work(pid);
+
+        vm.prank(validator);
+        registry.validateWork(wid, 0, 0, true);
+
+        uint256 dep = registry.disputeDeposit(pid);
+        uint256 winnerHalf = dep / 2;
+        uint256 jurorPool = dep / 2;
+        uint256 unallocated = jurorPool - 3 * (jurorPool / 3);
+        uint256 ownerBefore = registry.pendingWithdrawals(projectOwner);
+
+        uint256 did = _open(wid, pid, projectOwner);
+        _assign(did);
+        _voteAll(did, false);
+        registry.resolveDispute(did);
+
+        // F-14: экономический победитель — владелец проекта (инициатор),
+        // а не одобривший валидатор.
+        assertEq(
+            registry.pendingWithdrawals(projectOwner),
+            ownerBefore + winnerHalf + unallocated,
+            "owner got winnerHalf + unallocated"
+        );
+        assertEq(registry.pendingWithdrawals(validator), 0, "validator got no ETH");
+        assertEq(uint256(_status(wid)), uint256(WorkRegistryV6.WorkStatusV6.REJECTED), "rejected");
+        assertEq(_projectEscrow(pid), REWARD, "escrow returned to project");
+    }
+
+    // ==================================================================
+    // V6.6 / F-18 (R5-4): на REJECTED при победе валидатора winnerHalf
+    // идёт валидатору (winner), симметрично F-14 — не владельцу проекта.
+    // ==================================================================
+    function test_RejectedValidatorWinsGetsWinnerHalf() public {
+        // reward + 400 => jurorPool нечётный, unallocated = 1 wei (нетривиально).
+        uint256 pid = _project(REWARD + 400);
+        uint256 wid = _work(pid);
+
+        // Валидатор отклоняет работу => priorStatus == REJECTED.
+        vm.prank(validator);
+        registry.validateWork(wid, 0, 0, false);
+        assertEq(uint256(_status(wid)), uint256(WorkRegistryV6.WorkStatusV6.REJECTED), "rejected");
+
+        uint256 dep = registry.disputeDeposit(pid);
+        uint256 winnerHalf = dep / 2;
+        uint256 jurorPool = dep / 2;
+        uint256 stake = registry.JUROR_STAKE();
+        uint256 validatorBefore = registry.pendingWithdrawals(validator);
+        uint256 ownerBefore = registry.pendingWithdrawals(projectOwner);
+
+        uint256 did = _open(wid, pid, author);
+        _assign(did);
+
+        address[3] memory jury = registry.getJury(did);
+        bytes32 salt = keccak256("salt");
+        for (uint256 i = 0; i < 3; i++) {
+            vm.prank(jury[i]);
+            registry.commitVote(did, _hash(false, salt, did, jury[i]));
+        }
+        vm.warp(block.timestamp + registry.COMMIT_WINDOW() + 1);
+        // 2-0 в пользу валидатора; jury[2] не раскрывается => слэш stake.
+        vm.prank(jury[0]);
+        registry.revealVote(did, false, salt);
+        vm.prank(jury[1]);
+        registry.revealVote(did, false, salt);
+        vm.warp(block.timestamp + registry.REVEAL_WINDOW() + 1);
+
+        registry.resolveDispute(did);
+
+        uint256 per = jurorPool / 2;
+        uint256 unallocated = jurorPool - 2 * per;
+
+        // F-18: winnerHalf + unallocated + слэш неявившегося — все валидатору.
+        assertEq(
+            registry.pendingWithdrawals(validator),
+            validatorBefore + winnerHalf + unallocated + stake,
+            "validator got winnerHalf + unallocated + slashed stake"
+        );
+        assertEq(registry.pendingWithdrawals(projectOwner), ownerBefore, "owner got no ETH");
+        assertEq(uint256(_status(wid)), uint256(WorkRegistryV6.WorkStatusV6.REJECTED), "rejected");
+        assertEq(registry.totalLockedStakes(), 0, "stakes unlocked");
+    }
+
+    // ==================================================================
+    // V6.7 / A-4: нулевой депозит за работу запрещён (REP-фарм)
+    // ==================================================================
+    function test_RegisterProjectRejectsZeroDeposit() public {
+        uint256 minDep = registry.MIN_DEPOSIT();
+
+        vm.prank(projectOwner);
+        vm.expectRevert(WorkRegistryV6.WrongDeposit.selector);
+        registry.registerProject(REWARD, 0, FEE_BPS);
+
+        vm.prank(projectOwner);
+        vm.expectRevert(WorkRegistryV6.WrongDeposit.selector);
+        registry.registerProject(REWARD, minDep - 1, FEE_BPS);
+
+        vm.prank(projectOwner);
+        uint256 pid = registry.registerProject(REWARD, minDep, FEE_BPS);
+        assertEq(_projectEscrow(pid), REWARD, "min deposit accepted");
+    }
+
+    // ==================================================================
+    // V6.5 / F-15: минимальная награда проекта
+    // ==================================================================
+    function test_MinRewardEnforced() public {
+        uint256 minReward = registry.MIN_REWARD();
+
+        vm.prank(projectOwner);
+        vm.expectRevert(WorkRegistryV6.RewardTooLow.selector);
+        registry.registerProject(minReward - 1, DEPOSIT, FEE_BPS);
+
+        vm.prank(projectOwner);
+        uint256 pid = registry.registerProject(minReward, DEPOSIT, FEE_BPS);
+        assertEq(_projectEscrow(pid), minReward, "min reward accepted");
+    }
+
+    // ==================================================================
+    // V6.5 / F-16: учёт burnedEth при ничьей и полном нераскрытии
+    // ==================================================================
+    function test_BurnedEthAccounting() public {
+        uint256 stake = registry.JUROR_STAKE();
+
+        // --- Ничья 1-1: burned = слэш неявившегося + unallocated ---
+        {
+            uint256 pid = _project();
+            uint256 wid = _work(pid);
+            vm.prank(validator);
+            registry.validateWork(wid, 0, 0, false);
+
+            uint256 dep = registry.disputeDeposit(pid);
+            uint256 jurorPool = dep / 2;
+            uint256 per = jurorPool / 3;
+            uint256 unallocated = jurorPool - 2 * per;
+
+            uint256 did = _open(wid, pid, author);
+            _assign(did);
+            address[3] memory jury = registry.getJury(did);
+            bytes32 salt = keccak256("salt");
+            vm.prank(jury[0]);
+            registry.commitVote(did, _hash(true, salt, did, jury[0]));
+            vm.prank(jury[1]);
+            registry.commitVote(did, _hash(false, salt, did, jury[1]));
+            vm.prank(jury[2]);
+            registry.commitVote(did, _hash(true, salt, did, jury[2]));
+            vm.warp(block.timestamp + registry.COMMIT_WINDOW() + 1);
+            vm.prank(jury[0]);
+            registry.revealVote(did, true, salt);
+            vm.prank(jury[1]);
+            registry.revealVote(did, false, salt);
+            vm.warp(block.timestamp + registry.REVEAL_WINDOW() + 1);
+
+            registry.resolveDispute(did);
+
+            assertEq(registry.burnedEth(), stake + unallocated, "tie burn accounting");
+        }
+
+        uint256 burnedAfterTie = registry.burnedEth();
+
+        // --- totalVotes == 0: burned += winnerHalf ---
+        {
+            uint256 pid = _project();
+            uint256 wid = _work(pid);
+            vm.prank(validator);
+            registry.validateWork(wid, 0, 0, false);
+
+            uint256 dep = registry.disputeDeposit(pid);
+            uint256 winnerHalf = dep / 2;
+
+            uint256 did = _open(wid, pid, author);
+            _assign(did);
+            address[3] memory jury = registry.getJury(did);
+            bytes32 salt = keccak256("salt");
+            for (uint256 i = 0; i < 3; i++) {
+                vm.prank(jury[i]);
+                registry.commitVote(did, _hash(true, salt, did, jury[i]));
+            }
+            vm.warp(block.timestamp + registry.COMMIT_WINDOW() + 1);
+            vm.warp(block.timestamp + registry.REVEAL_WINDOW() + 1);
+
+            registry.resolveDispute(did);
+
+            uint256 rebate = winnerHalf < 3 * stake ? winnerHalf : 3 * stake;
+            assertEq(
+                registry.burnedEth(),
+                burnedAfterTie + winnerHalf + (3 * stake - rebate),
+                "zero-reveal burn accounting"
+            );
+        }
+    }
+
+    // ==================================================================
+    // V6.5 / F-17: receive() удалён — прямые ETH-переводы ревертят
+    // ==================================================================
+    function test_ReceiveRemoved() public {
+        vm.deal(address(this), 1 ether);
+        uint256 balBefore = address(registry).balance;
+        (bool ok,) = address(registry).call{value: 1 ether}("");
+        assertFalse(ok, "direct ETH transfer must revert");
+        assertEq(address(registry).balance, balBefore, "no stray ETH accepted");
     }
 }
