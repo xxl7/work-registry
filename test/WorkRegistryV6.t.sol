@@ -3,6 +3,7 @@ pragma solidity 0.8.24;
 
 import "forge-std/Test.sol";
 import "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
 import "../src/WorkToken.sol";
 import "../src/WorkRegistryV6.sol";
 
@@ -48,6 +49,21 @@ contract FeeOnTransferOutToken is ERC20 {
         } else {
             super._update(from, to, value);
         }
+    }
+}
+
+/// @dev V6.11 hook demo: `_seed` override (будущий Chainlink VRF). Возвращает
+///      фиксированный ненулевой сид, поэтому assignJury работает без
+///      blockhash — доказывает, что абстракция seed действительно виртуальна.
+contract SeedOverrideRegistry is WorkRegistryV6 {
+    uint256 public immutable FIXED_SEED;
+
+    constructor(address _token, address _owner, uint256 _seed_) WorkRegistryV6(_token, _owner) {
+        FIXED_SEED = _seed_;
+    }
+
+    function _seed(uint256) internal view override returns (uint256) {
+        return FIXED_SEED;
     }
 }
 
@@ -2153,5 +2169,230 @@ contract WorkRegistryV6Test is Test {
         (bool ok,) = address(registry).call{value: 1 ether}("");
         assertFalse(ok, "direct ETH transfer must revert");
         assertEq(address(registry).balance, balBefore, "no stray ETH accepted");
+    }
+
+    // ==================================================================
+    // V6.11: геттеры commits/revealed
+    // ==================================================================
+    function test_CommitsGetter() public {
+        uint256 pid = _project();
+        uint256 wid = _work(pid);
+        vm.prank(validator);
+        registry.validateWork(wid, 0, 0, false); // REJECTED
+        uint256 did = _open(wid, pid, author);
+        _assign(did);
+        address[] memory jury = registry.getJury(did);
+
+        bytes32 salt = keccak256("salt");
+        bytes32 h = _hash(true, salt, did, jury[0]);
+        assertEq(registry.commits(did, jury[0]), bytes32(0), "no commit yet");
+        vm.prank(jury[0]);
+        registry.commitVote(did, h);
+        assertEq(registry.commits(did, jury[0]), h, "commits getter");
+        assertEq(registry.commits(did, jury[1]), bytes32(0), "other juror still empty");
+    }
+
+    function test_RevealedGetter() public {
+        uint256 pid = _project();
+        uint256 wid = _work(pid);
+        vm.prank(validator);
+        registry.validateWork(wid, 0, 0, false);
+        uint256 did = _open(wid, pid, author);
+        _assign(did);
+        address[] memory jury = registry.getJury(did);
+
+        bytes32 salt = keccak256("salt");
+        for (uint256 i = 0; i < 3; i++) {
+            vm.prank(jury[i]);
+            registry.commitVote(did, _hash(true, salt, did, jury[i]));
+        }
+        assertFalse(registry.revealed(did, jury[0]), "not revealed yet");
+        vm.warp(block.timestamp + registry.COMMIT_WINDOW() + 1);
+        vm.prank(jury[0]);
+        registry.revealVote(did, true, salt);
+        assertTrue(registry.revealed(did, jury[0]), "revealed getter");
+        assertFalse(registry.revealed(did, jury[1]), "other juror not revealed");
+    }
+
+    // ==================================================================
+    // V6.11: Pausable — блокирует «входящие», не блокирует выход
+    // ==================================================================
+    function test_Pause_BlocksIncoming() public {
+        uint256 pid = _project();
+        uint256 widRej = _work(pid);
+        vm.prank(validator);
+        registry.validateWork(widRej, 0, 0, false);
+        uint256 widRej2 = _work(pid);
+        vm.prank(validator);
+        registry.validateWork(widRej2, 0, 0, false);
+        uint256 widPend = _work(pid); // остаётся PENDING
+
+        uint256 did = _open(widRej, pid, author);
+        _assign(did);
+        address[] memory jury = registry.getJury(did);
+
+        registry.pause();
+        assertTrue(registry.paused(), "paused");
+
+        vm.prank(projectOwner);
+        vm.expectRevert(Pausable.EnforcedPause.selector);
+        registry.registerProject(REWARD, DEPOSIT, FEE_BPS);
+
+        vm.prank(author);
+        vm.expectRevert(Pausable.EnforcedPause.selector);
+        registry.submitWork{value: DEPOSIT}(pid, "x", 0);
+
+        vm.prank(validator);
+        vm.expectRevert(Pausable.EnforcedPause.selector);
+        registry.validateWork(widPend, 0, 0, false);
+
+        uint256 depRej = registry.disputeDeposit(pid);
+        vm.prank(author);
+        vm.expectRevert(Pausable.EnforcedPause.selector);
+        registry.openDispute{value: depRej}(widRej2, "r");
+
+        vm.prank(projectOwner);
+        vm.expectRevert(Pausable.EnforcedPause.selector);
+        registry.topUpRewardEscrow(pid, 1 ether);
+
+        vm.expectRevert(Pausable.EnforcedPause.selector);
+        registry.queueRepGrant(author, 10);
+
+        vm.expectRevert(Pausable.EnforcedPause.selector);
+        registry.executeRepGrant(author);
+
+        vm.prank(jury[0]);
+        vm.expectRevert(Pausable.EnforcedPause.selector);
+        registry.commitVote(did, _hash(true, keccak256("s"), did, jury[0]));
+
+        vm.prank(jury[0]);
+        vm.expectRevert(Pausable.EnforcedPause.selector);
+        registry.revealVote(did, true, keccak256("s"));
+
+        vm.expectRevert(Pausable.EnforcedPause.selector);
+        registry.assignJury(did);
+
+        vm.expectRevert(Pausable.EnforcedPause.selector);
+        registry.appeal(did);
+
+        vm.deal(validator, 1 ether);
+        vm.prank(validator);
+        vm.expectRevert(Pausable.EnforcedPause.selector);
+        registry.becomeJuror{value: 0.5 ether}();
+
+        vm.prank(j1);
+        vm.expectRevert(Pausable.EnforcedPause.selector);
+        registry.leaveJuror();
+
+        registry.unpause();
+        assertFalse(registry.paused(), "unpaused");
+        // после unpause обычный поток снова работает
+        vm.prank(validator);
+        registry.validateWork(widPend, 0, 0, false);
+        assertEq(uint256(_status(widPend)), uint256(WorkRegistryV6.WorkStatusV6.REJECTED), "works after unpause");
+    }
+
+    function test_Pause_AllowsExit() public {
+        uint256 pid = _project();
+        uint256 wid = _work(pid);
+        vm.prank(validator);
+        registry.validateWork(wid, 0, 0, false);
+        uint256 did = _open(wid, pid, author);
+        _assign(did);
+        address[] memory jury = registry.getJury(did);
+        bytes32 salt = keccak256("salt");
+        for (uint256 i = 0; i < 3; i++) {
+            vm.prank(jury[i]);
+            registry.commitVote(did, _hash(true, salt, did, jury[i]));
+        }
+        vm.warp(block.timestamp + registry.COMMIT_WINDOW() + 1);
+        for (uint256 i = 0; i < 3; i++) {
+            vm.prank(jury[i]);
+            registry.revealVote(did, true, salt);
+        }
+        vm.warp(block.timestamp + registry.REVEAL_WINDOW() + 1);
+
+        // второй спор — чтобы проверить cancelDispute при паузе
+        uint256 wid2 = _work(pid);
+        vm.prank(validator);
+        registry.validateWork(wid2, 0, 0, false);
+        uint256 did2 = _open(wid2, pid, author);
+
+        registry.pause();
+
+        // resolve + finalize разрешены при паузе
+        registry.resolveDispute(did);
+        vm.warp(registry.disputeAppealDeadline(did) + 1);
+        registry.finalizeDispute(did);
+        assertTrue(registry.disputeResolved(wid), "finalized while paused");
+
+        // cancelDispute разрешён при паузе (permissionless, по истечении seed)
+        uint256 sb = registry.disputeSeedBlock(did2);
+        vm.roll(sb + registry.SEED_WINDOW() + 1);
+        uint256 before = registry.pendingWithdrawals(author);
+        registry.cancelDispute(did2);
+        assertEq(uint256(_status(wid2)), uint256(WorkRegistryV6.WorkStatusV6.REJECTED), "cancelled while paused");
+        assertGt(registry.pendingWithdrawals(author), before, "refund credited while paused");
+
+        // withdraw разрешён при паузе
+        assertGt(registry.pendingWithdrawals(author), 0);
+        vm.prank(author);
+        registry.withdraw();
+        assertEq(registry.pendingWithdrawals(author), 0, "withdrawn while paused");
+    }
+
+    // ==================================================================
+    // V6.11: seed-абстракция (поведение не изменилось + override-хук)
+    // ==================================================================
+    function test_SeedAbstraction() public {
+        // (1) обычный путь: seed из blockhash, жюри назначается как раньше
+        uint256 pid = _project();
+        uint256 wid = _work(pid);
+        vm.prank(validator);
+        registry.validateWork(wid, 0, 0, false);
+        uint256 did = _open(wid, pid, author);
+        _assign(did);
+        address[] memory jury = registry.getJury(did);
+        assertEq(jury.length, 3, "jury size via blockhash seed");
+        for (uint256 i = 0; i < 3; i++) assertTrue(jury[i] != address(0), "seeded juror");
+
+        // (2) override-хук будущего VRF: фиксированный ненулевой seed,
+        //     assignJury работает без vm.setBlockhash
+        SeedOverrideRegistry r2 = new SeedOverrideRegistry(address(token), address(this), uint256(keccak256("vrf-seed")));
+        r2.queueRepGrant(validator, 100);
+        r2.queueRepGrant(j1, 50);
+        r2.queueRepGrant(j2, 50);
+        r2.queueRepGrant(j3, 50);
+        vm.warp(block.timestamp + r2.REP_GRANT_DELAY() + 1);
+        r2.executeRepGrant(validator);
+        r2.executeRepGrant(j1);
+        r2.executeRepGrant(j2);
+        r2.executeRepGrant(j3);
+        vm.prank(j1);
+        r2.becomeJuror{value: 0.5 ether}();
+        vm.prank(j2);
+        r2.becomeJuror{value: 0.5 ether}();
+        vm.prank(j3);
+        r2.becomeJuror{value: 0.5 ether}();
+
+        vm.prank(projectOwner);
+        token.approve(address(r2), type(uint256).max);
+        vm.prank(projectOwner);
+        uint256 pid2 = r2.registerProject(REWARD, DEPOSIT, FEE_BPS);
+        vm.prank(projectOwner);
+        r2.addValidator(pid2, validator);
+        vm.prank(author);
+        uint256 wid2 = r2.submitWork{value: DEPOSIT}(pid2, "ipfs://x", 0);
+        vm.prank(validator);
+        r2.validateWork(wid2, 0, 0, false);
+        vm.roll(block.number + 10);
+        uint256 dep2 = r2.disputeDeposit(pid2);
+        vm.prank(author);
+        uint256 did2 = r2.openDispute{value: dep2}(wid2, "r");
+        vm.roll(r2.disputeSeedBlock(did2) + 1);
+        // без setBlockhash: сид приходит из override
+        r2.assignJury(did2);
+        address[] memory jury2 = r2.getJury(did2);
+        assertEq(jury2.length, 3, "override seed assigns jury");
     }
 }

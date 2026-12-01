@@ -4,6 +4,7 @@ pragma solidity ^0.8.24;
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 
@@ -13,7 +14,7 @@ import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 ///      владельца проекта в WORK, минта нет.
 ///      S-3: спор проходит до 1 + MAX_APPEALS инстанций (3/5/7 арбитров);
 ///      проигравшая сторона может апеллировать, внося удвоенный депозит.
-contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
+contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard, Pausable {
     using SafeERC20 for IERC20;
 
     uint256 public constant VALIDATOR_REP    = 100;
@@ -298,6 +299,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     function registerProject(uint256 reward, uint256 depositAmount, uint16 feeBps)
         external
         nonReentrant
+        whenNotPaused
         returns (uint256 projectId)
     {
         if (feeBps > MAX_FEE_BPS) revert FeeTooHigh();
@@ -322,7 +324,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         emit ProjectRegistered(projectId, msg.sender, reward, feeBps);
     }
 
-    function topUpRewardEscrow(uint256 projectId, uint256 amount) external nonReentrant {
+    function topUpRewardEscrow(uint256 projectId, uint256 amount) external nonReentrant whenNotPaused {
         if (projects[projectId].owner != msg.sender) revert NotProjectOwner();
         if (amount == 0) revert InvalidStatus();
 
@@ -377,7 +379,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         emit ValidatorRemoved(projectId, validator);
     }
 
-    function queueRepGrant(address user, uint256 amount) external onlyOwner {
+    function queueRepGrant(address user, uint256 amount) external onlyOwner whenNotPaused {
         if (user == address(0)) revert ZeroAddress();
         if (amount == 0) revert InvalidStatus();
         if (pendingRepGrants[user].amount != 0) revert PendingRepGrantExists();
@@ -392,7 +394,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         emit RepGrantCancelled(user);
     }
 
-    function executeRepGrant(address user) external nonReentrant {
+    function executeRepGrant(address user) external nonReentrant whenNotPaused {
         RepGrant memory grant = pendingRepGrants[user];
         if (grant.eta == 0 || grant.amount == 0) revert NothingToRetry();
         if (block.timestamp < grant.eta) revert TimelockNotReady();
@@ -408,6 +410,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     function submitWork(uint256 projectId, string calldata uri, uint8 difficulty)
         external
         payable
+        whenNotPaused
         returns (uint256 workId)
     {
         Project memory p = projects[projectId];
@@ -448,7 +451,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         emit WorkCancelled(workId, w.author, dep);
     }
 
-    function validateWork(uint256 workId, uint8, uint8, bool approve) external nonReentrant {
+    function validateWork(uint256 workId, uint8, uint8, bool approve) external nonReentrant whenNotPaused {
         Work storage w = works[workId];
         if (w.status != WorkStatusV6.PENDING) revert InvalidStatus();
 
@@ -531,7 +534,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     // =====================================================================
     // ПУЛ АРБИТРОВ
     // =====================================================================
-    function becomeJuror() external payable nonReentrant {
+    function becomeJuror() external payable nonReentrant whenNotPaused {
         if (isJuror[msg.sender]) revert AlreadyJuror();
         if (activeJurors.length >= MAX_JURORS) revert JuryPoolFull();
         if (rep[msg.sender] < MIN_JURY_REP) revert RepTooLow();
@@ -544,7 +547,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         emit JurorJoined(msg.sender, msg.value);
     }
 
-    function leaveJuror() external nonReentrant {
+    function leaveJuror() external nonReentrant whenNotPaused {
         if (!isJuror[msg.sender]) revert NotAValidator();
         if (lockedStakes[msg.sender] != 0) revert StakeLocked();
         // A-2/#4: assignJury доступен в течение всего SEED_WINDOW после
@@ -585,6 +588,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         external
         payable
         nonReentrant
+        whenNotPaused
         returns (uint256 disputeId)
     {
         if (disputeResolved[workId]) revert InvalidStatus();
@@ -629,7 +633,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         emit DisputeOpened(disputeId, workId, msg.sender, reasonURI);
     }
 
-    function assignJury(uint256 disputeId) external nonReentrant {
+    function assignJury(uint256 disputeId) external nonReentrant whenNotPaused {
         Dispute storage d = disputes[disputeId];
         if (d.status != DisputeStatus.OPEN) revert DisputeNotOpen();
         if (d.juryAssigned) revert JuryAlreadyAssigned();
@@ -638,8 +642,8 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         if (block.number <= seedBlock) revert SeedNotReady();
         if (block.number > seedBlock + SEED_WINDOW) revert SeedExpired();
 
-        bytes32 blockHash = blockhash(seedBlock);
-        if (blockHash == 0) revert SeedNotReady();
+        uint256 seedVal = _seed(disputeId);
+        if (seedVal == 0) revert SeedNotReady();
 
         Work storage w = works[d.workId];
         address pOwner = projects[w.projectId].owner;
@@ -659,7 +663,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         }
         if (eligibleCount < s) revert NotEnoughJurors();
 
-        uint256 rnd = uint256(keccak256(abi.encodePacked(blockHash, disputeId, d.round, address(this))));
+        uint256 rnd = uint256(keccak256(abi.encodePacked(seedVal, disputeId, d.round, address(this))));
 
         for (uint256 i; i < s;) {
             rnd = uint256(keccak256(abi.encodePacked(rnd, i)));
@@ -717,7 +721,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         emit DisputeCancelled(disputeId, d.deposit);
     }
 
-    function commitVote(uint256 disputeId, bytes32 commitHash) external {
+    function commitVote(uint256 disputeId, bytes32 commitHash) external whenNotPaused {
         Dispute storage d = disputes[disputeId];
         if (d.status != DisputeStatus.OPEN) revert DisputeNotOpen();
         if (!d.juryAssigned) revert JuryNotAssigned();
@@ -729,7 +733,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         emit VoteCommitted(disputeId, msg.sender);
     }
 
-    function revealVote(uint256 disputeId, bool supportAuthor, bytes32 secretSalt) external {
+    function revealVote(uint256 disputeId, bool supportAuthor, bytes32 secretSalt) external whenNotPaused {
         Dispute storage d = disputes[disputeId];
         if (d.status != DisputeStatus.OPEN) revert DisputeNotOpen();
         if (!d.juryAssigned) revert JuryNotAssigned();
@@ -827,7 +831,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     /// @notice S-3: апелляция проигравшей стороны. Пересоздаёт жюри большего
     ///      размера (3 -> 5 -> 7) с новым seed/commit/reveal; взнос —
     ///      `baseDeposit * 2^newRound`, он становится депозитом инстанции.
-    function appeal(uint256 disputeId) external payable nonReentrant {
+    function appeal(uint256 disputeId) external payable nonReentrant whenNotPaused {
         Dispute storage d = disputes[disputeId];
         if (d.status != DisputeStatus.RESOLVED_PENDING_APPEAL) revert DisputeNotOpen();
         if (d.round >= MAX_APPEALS) revert NoAppeal();
@@ -1036,6 +1040,13 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
     function _jurySizeForRound(uint256 round) internal pure returns (uint256) {
         // 3 + 2*round: инстанции 0/1/2 => 3/5/7 арбитров.
         return JURY_SIZE + 2 * round;
+    }
+
+    /// @dev Seed для выбора жюри и commit/reveal. Абстракция под будущий
+    ///      Chainlink VRF: "V6.11-mainnet override with VRF". Поведение
+    ///      идентично прямому `uint256(blockhash(seedBlock))`.
+    function _seed(uint256 disputeId) internal view virtual returns (uint256) {
+        return uint256(blockhash(disputes[disputeId].seedBlock));
     }
 
     function _isSelectedJuror(Dispute storage d, address who) internal view returns (bool) {
@@ -1308,9 +1319,30 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard {
         return (d.status, d.juryAssigned, d.seedBlock, d.commitDeadline, d.revealDeadline);
     }
 
+    /// @notice Внешний геттер commit-хеша арбитра (раскрывается на фронте).
+    function commits(uint256 disputeId, address juror) external view returns (bytes32) {
+        return disputes[disputeId].commits[juror];
+    }
+
+    /// @notice Внешний геттер флага reveal арбитра.
+    function revealed(uint256 disputeId, address juror) external view returns (bool) {
+        return disputes[disputeId].revealed[juror];
+    }
+
     // =====================================================================
     // АДМИНИСТРИРОВАНИЕ
     // =====================================================================
+    /// @dev Pausable: останавливает только «входящие» операции. Завершение
+    ///      споров (resolveDispute/finalizeDispute/cancelDispute) и вывод
+    ///      средств (withdraw/withdrawToken) работают при паузе.
+    function pause() external onlyOwner {
+        _pause();
+    }
+
+    function unpause() external onlyOwner {
+        _unpause();
+    }
+
     function renounceOwnership() public override {
         revert CannotRenounceOwnership();
     }
