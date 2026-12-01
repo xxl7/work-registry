@@ -1,0 +1,471 @@
+'forge clean' running (wd: C:\Users\Gringo\Desktop\work-registry-v2)
+'forge config --json' running
+'forge build --build-info --deny never --skip ./test/** ./script/** --force' running (wd: C:\Users\Gringo\Desktop\work-registry-v2)
+INFO:Detectors:
+Detector: arbitrary-send-eth
+WorkRegistryV3._sendEth(address,uint256) (src/WorkRegistryV3.sol#365-370) sends eth to arbitrary user
+	Dangerous calls:
+	- (ok,None) = to.call{value: amount}() (src/WorkRegistryV3.sol#368-369)
+WorkRegistryV4._sendEth(address,uint256) (src/WorkRegistryV4.sol#453-460) sends eth to arbitrary user
+	Dangerous calls:
+	- (ok,None) = to.call{value: amount}() (src/WorkRegistryV4.sol#457-458)
+Reference: https://github.com/crytic/slither/wiki/Detector-Documentation#functions-that-send-ether-to-arbitrary-destinations
+INFO:Detectors:
+Detector: weak-prng
+WorkRegistryV4.openDispute(uint256,string) (src/WorkRegistryV4.sol#257-301) uses a weak PRNG: "chosenIndices[1] = (seed / 100) % activeJurors.length (src/WorkRegistryV4.sol#287-290)" 
+WorkRegistryV4.openDispute(uint256,string) (src/WorkRegistryV4.sol#257-301) uses a weak PRNG: "chosenIndices[2] = (chosenIndices[2] + 1) % activeJurors.length (src/WorkRegistryV4.sol#294-295)" 
+WorkRegistryV4.openDispute(uint256,string) (src/WorkRegistryV4.sol#257-301) uses a weak PRNG: "chosenIndices[0] = seed % activeJurors.length (src/WorkRegistryV4.sol#287)" 
+WorkRegistryV4.openDispute(uint256,string) (src/WorkRegistryV4.sol#257-301) uses a weak PRNG: "chosenIndices[2] = (chosenIndices[2] + 1) % activeJurors.length (src/WorkRegistryV4.sol#297-298)" 
+WorkRegistryV4.openDispute(uint256,string) (src/WorkRegistryV4.sol#257-301) uses a weak PRNG: "chosenIndices[2] = (seed / 10000) % activeJurors.length (src/WorkRegistryV4.sol#290-291)" 
+WorkRegistryV4.openDispute(uint256,string) (src/WorkRegistryV4.sol#257-301) uses a weak PRNG: "chosenIndices[1] = (chosenIndices[1] + 1) % activeJurors.length (src/WorkRegistryV4.sol#291-293)" 
+WorkRegistryV5.openDispute(uint256,string) (src/WorkRegistryV5.sol#267-325) uses a weak PRNG: "candidate = activeJurors[(seed + i) % activeJurors.length] (src/WorkRegistryV5.sol#292-294)" 
+WorkRegistryV6.openDispute(uint256,string) (src/WorkRegistryV6.sol#369-437) uses a weak PRNG: "candidate = activeJurors[(start + i) % poolSize] (src/WorkRegistryV6.sol#409-410)" 
+WorkRegistryV6.openDispute(uint256,string) (src/WorkRegistryV6.sol#369-437) uses a weak PRNG: "start = uint256(keccak256(bytes)(abi.encodePacked(block.timestamp,block.prevrandao,workId,msg.sender,disputeCount))) % poolSize (src/WorkRegistryV6.sol#401-406)" 
+Reference: https://github.com/crytic/slither/wiki/Detector-Documentation#weak-PRNG
+INFO:Detectors:
+Detector: reentrancy-eth
+Reentrancy in WorkRegistryV4.resolveDispute(uint256) (src/WorkRegistryV4.sol#335-402):
+	External calls:
+	- _sendEth(owner(),stake) (src/WorkRegistryV4.sol#355-356)
+		- (ok,None) = to.call{value: amount}() (src/WorkRegistryV4.sol#457-458)
+	- _sendEth(juror,rewardPerJuror) (src/WorkRegistryV4.sol#360)
+		- (ok,None) = to.call{value: amount}() (src/WorkRegistryV4.sol#457-458)
+	State variables written after the call(s):
+	- _removeJuror(juror) (src/WorkRegistryV4.sol#355)
+		- activeJurors[i] = activeJurors[activeJurors.length - 1] (src/WorkRegistryV4.sol#247-248)
+		- activeJurors.pop() (src/WorkRegistryV4.sol#249-251)
+	WorkRegistryV4.activeJurors (src/WorkRegistryV4.sol#63-64) can be used in cross function reentrancies:
+	- WorkRegistryV4.activeJurors (src/WorkRegistryV4.sol#63-64)
+	- d.status = DisputeStatus.CANCELLED (src/WorkRegistryV4.sol#364-365)
+	WorkRegistryV4.disputes (src/WorkRegistryV4.sol#83-84) can be used in cross function reentrancies:
+	- WorkRegistryV4.commitVote(uint256,bytes32) (src/WorkRegistryV4.sol#302-316)
+	- WorkRegistryV4.disputes (src/WorkRegistryV4.sol#83-84)
+	- WorkRegistryV4.getCommit(uint256,address) (src/WorkRegistryV4.sol#86-89)
+	- WorkRegistryV4.getJury(uint256) (src/WorkRegistryV4.sol#89-93)
+	- WorkRegistryV4.revealVote(uint256,bool,bytes32) (src/WorkRegistryV4.sol#316-335)
+	- d.status = DisputeStatus.RESOLVED_AUTHOR (src/WorkRegistryV4.sol#379-382)
+	WorkRegistryV4.disputes (src/WorkRegistryV4.sol#83-84) can be used in cross function reentrancies:
+	- WorkRegistryV4.commitVote(uint256,bytes32) (src/WorkRegistryV4.sol#302-316)
+	- WorkRegistryV4.disputes (src/WorkRegistryV4.sol#83-84)
+	- WorkRegistryV4.getCommit(uint256,address) (src/WorkRegistryV4.sol#86-89)
+	- WorkRegistryV4.getJury(uint256) (src/WorkRegistryV4.sol#89-93)
+	- WorkRegistryV4.revealVote(uint256,bool,bytes32) (src/WorkRegistryV4.sol#316-335)
+	- d.status = DisputeStatus.RESOLVED_VALIDATOR (src/WorkRegistryV4.sol#387-388)
+	WorkRegistryV4.disputes (src/WorkRegistryV4.sol#83-84) can be used in cross function reentrancies:
+	- WorkRegistryV4.commitVote(uint256,bytes32) (src/WorkRegistryV4.sol#302-316)
+	- WorkRegistryV4.disputes (src/WorkRegistryV4.sol#83-84)
+	- WorkRegistryV4.getCommit(uint256,address) (src/WorkRegistryV4.sol#86-89)
+	- WorkRegistryV4.getJury(uint256) (src/WorkRegistryV4.sol#89-93)
+	- WorkRegistryV4.revealVote(uint256,bool,bytes32) (src/WorkRegistryV4.sol#316-335)
+	- jurorStake[juror] = 0 (src/WorkRegistryV4.sol#354)
+	WorkRegistryV4.jurorStake (src/WorkRegistryV4.sol#65-66) can be used in cross function reentrancies:
+	- WorkRegistryV4.jurorStake (src/WorkRegistryV4.sol#65-66)
+	- w.status = WorkStatusV3.APPROVED (src/WorkRegistryV4.sol#382-383)
+	WorkRegistryV4.works (src/WorkRegistryV4.sol#54-56) can be used in cross function reentrancies:
+	- WorkRegistryV4.submitWork(uint256,string,uint8) (src/WorkRegistryV4.sol#176-185)
+	- WorkRegistryV4.works (src/WorkRegistryV4.sol#54-56)
+	- w.status = WorkStatusV3.REJECTED (src/WorkRegistryV4.sol#389-390)
+	WorkRegistryV4.works (src/WorkRegistryV4.sol#54-56) can be used in cross function reentrancies:
+	- WorkRegistryV4.submitWork(uint256,string,uint8) (src/WorkRegistryV4.sol#176-185)
+	- WorkRegistryV4.works (src/WorkRegistryV4.sol#54-56)
+	- w.escrow = 0 (src/WorkRegistryV4.sol#394)
+	WorkRegistryV4.works (src/WorkRegistryV4.sol#54-56) can be used in cross function reentrancies:
+	- WorkRegistryV4.submitWork(uint256,string,uint8) (src/WorkRegistryV4.sol#176-185)
+	- WorkRegistryV4.works (src/WorkRegistryV4.sol#54-56)
+	- w.status = WorkStatusV3.APPROVED_PENDING (src/WorkRegistryV4.sol#365-367)
+	WorkRegistryV4.works (src/WorkRegistryV4.sol#54-56) can be used in cross function reentrancies:
+	- WorkRegistryV4.submitWork(uint256,string,uint8) (src/WorkRegistryV4.sol#176-185)
+	- WorkRegistryV4.works (src/WorkRegistryV4.sol#54-56)
+	- w.status = WorkStatusV3.REJECTED (src/WorkRegistryV4.sol#365-367)
+	WorkRegistryV4.works (src/WorkRegistryV4.sol#54-56) can be used in cross function reentrancies:
+	- WorkRegistryV4.submitWork(uint256,string,uint8) (src/WorkRegistryV4.sol#176-185)
+	- WorkRegistryV4.works (src/WorkRegistryV4.sol#54-56)
+Reentrancy in WorkRegistryV4.resolveDispute(uint256) (src/WorkRegistryV4.sol#335-402):
+	External calls:
+	- _sendEth(owner(),stake) (src/WorkRegistryV4.sol#355-356)
+		- (ok,None) = to.call{value: amount}() (src/WorkRegistryV4.sol#457-458)
+	- _sendEth(juror,rewardPerJuror) (src/WorkRegistryV4.sol#360)
+		- (ok,None) = to.call{value: amount}() (src/WorkRegistryV4.sol#457-458)
+	- _releaseEscrow(d.workId) (src/WorkRegistryV4.sol#384)
+		- ! workToken.transfer(w.author,payout) (src/WorkRegistryV4.sol#439-440)
+		- fee > 0 && ! workToken.transfer(owner(),fee) (src/WorkRegistryV4.sol#440-442)
+	External calls sending eth:
+	- _sendEth(owner(),stake) (src/WorkRegistryV4.sol#355-356)
+		- (ok,None) = to.call{value: amount}() (src/WorkRegistryV4.sol#457-458)
+	- _sendEth(juror,rewardPerJuror) (src/WorkRegistryV4.sol#360)
+		- (ok,None) = to.call{value: amount}() (src/WorkRegistryV4.sol#457-458)
+	State variables written after the call(s):
+	- _releaseEscrow(d.workId) (src/WorkRegistryV4.sol#384)
+		- w.status = WorkStatusV3.APPROVED (src/WorkRegistryV4.sol#430)
+		- w.escrow = 0 (src/WorkRegistryV4.sol#433)
+		- w.status = WorkStatusV3.APPROVED (src/WorkRegistryV4.sol#433-434)
+	WorkRegistryV4.works (src/WorkRegistryV4.sol#54-56) can be used in cross function reentrancies:
+	- WorkRegistryV4.submitWork(uint256,string,uint8) (src/WorkRegistryV4.sol#176-185)
+	- WorkRegistryV4.works (src/WorkRegistryV4.sol#54-56)
+Reference: https://github.com/crytic/slither/wiki/Detector-Documentation#reentrancy-vulnerabilities-1
+INFO:Detectors:
+Detector: incorrect-equality
+WorkRegistryV4.openDispute(uint256,string) (src/WorkRegistryV4.sol#257-301) uses a dangerous strict equality:
+	- chosenIndices[1] == chosenIndices[0] (src/WorkRegistryV4.sol#291)
+WorkRegistryV4.openDispute(uint256,string) (src/WorkRegistryV4.sol#257-301) uses a dangerous strict equality:
+	- chosenIndices[2] == chosenIndices[0] || chosenIndices[2] == chosenIndices[1] (src/WorkRegistryV4.sol#293-294)
+WorkRegistryV4.openDispute(uint256,string) (src/WorkRegistryV4.sol#257-301) uses a dangerous strict equality:
+	- chosenIndices[2] == chosenIndices[0] || chosenIndices[2] == chosenIndices[1] (src/WorkRegistryV4.sol#297)
+WorkRegistryV6._creditToken(address,uint256) (src/WorkRegistryV6.sol#686-692) uses a dangerous strict equality:
+	- amount == 0 (src/WorkRegistryV6.sol#689)
+Reference: https://github.com/crytic/slither/wiki/Detector-Documentation#dangerous-strict-equalities
+INFO:Detectors:
+Detector: reentrancy-no-eth
+Reentrancy in WorkRegistryV5._mintAndPayAuthor(uint256,uint256) (src/WorkRegistryV5.sol#473-482):
+	External calls:
+	- success = _mintToEscrow(workId,amount) (src/WorkRegistryV5.sol#478-480)
+		- workToken.mint(address(this),amount) (src/WorkRegistryV5.sol#447-455)
+	State variables written after the call(s):
+	- w.escrow = amount (src/WorkRegistryV5.sol#480-481)
+	WorkRegistryV5.works (src/WorkRegistryV5.sol#54-56) can be used in cross function reentrancies:
+	- WorkRegistryV5.submitWork(uint256,string,uint8) (src/WorkRegistryV5.sol#179-188)
+	- WorkRegistryV5.works (src/WorkRegistryV5.sol#54-56)
+Reentrancy in WorkRegistryV5._mintAndPayAuthor(uint256,uint256) (src/WorkRegistryV5.sol#473-482):
+	External calls:
+	- success = _mintToEscrow(workId,amount) (src/WorkRegistryV5.sol#478-480)
+		- workToken.mint(address(this),amount) (src/WorkRegistryV5.sol#447-455)
+	- _releaseEscrow(workId) (src/WorkRegistryV5.sol#481-482)
+		- ! workToken.transfer(w.author,payout) (src/WorkRegistryV5.sol#468-469)
+		- fee > 0 && ! workToken.transfer(owner(),fee) (src/WorkRegistryV5.sol#470-471)
+	State variables written after the call(s):
+	- _releaseEscrow(workId) (src/WorkRegistryV5.sol#481-482)
+		- w.status = WorkStatusV5.APPROVED (src/WorkRegistryV5.sol#459)
+		- w.escrow = 0 (src/WorkRegistryV5.sol#462)
+		- w.status = WorkStatusV5.APPROVED (src/WorkRegistryV5.sol#462-463)
+	WorkRegistryV5.works (src/WorkRegistryV5.sol#54-56) can be used in cross function reentrancies:
+	- WorkRegistryV5.submitWork(uint256,string,uint8) (src/WorkRegistryV5.sol#179-188)
+	- WorkRegistryV5.works (src/WorkRegistryV5.sol#54-56)
+Reentrancy in WorkRegistryV6._mintAndPayAuthor(uint256,uint256) (src/WorkRegistryV6.sol#645-653):
+	External calls:
+	- ! _mintToEscrow(workId,amount) (src/WorkRegistryV6.sol#648-649)
+		- workToken.mint(address(this),amount) (src/WorkRegistryV6.sol#625-641)
+	State variables written after the call(s):
+	- _releaseEscrow(workId) (src/WorkRegistryV6.sol#653)
+		- pendingTokenWithdrawals[to] += amount (src/WorkRegistryV6.sol#692)
+	WorkRegistryV6.pendingTokenWithdrawals (src/WorkRegistryV6.sol#127) can be used in cross function reentrancies:
+	- WorkRegistryV6.pendingTokenWithdrawals (src/WorkRegistryV6.sol#127)
+	- _releaseEscrow(workId) (src/WorkRegistryV6.sol#653)
+		- rewardPaid[workId] = true (src/WorkRegistryV6.sol#664-665)
+	WorkRegistryV6.rewardPaid (src/WorkRegistryV6.sol#136-137) can be used in cross function reentrancies:
+	- WorkRegistryV6.rewardPaid (src/WorkRegistryV6.sol#136-137)
+Reentrancy in WorkRegistryV6._mintToEscrow(uint256,uint256) (src/WorkRegistryV6.sol#612-641):
+	External calls:
+	- workToken.mint(address(this),amount) (src/WorkRegistryV6.sol#625-641)
+	State variables written after the call(s):
+	- totalMinted += received (src/WorkRegistryV6.sol#632-633)
+	WorkRegistryV6.totalMinted (src/WorkRegistryV6.sol#137) can be used in cross function reentrancies:
+	- WorkRegistryV6.totalMinted (src/WorkRegistryV6.sol#137)
+	- totalMinted += amount (src/WorkRegistryV6.sol#641)
+	WorkRegistryV6.totalMinted (src/WorkRegistryV6.sol#137) can be used in cross function reentrancies:
+	- WorkRegistryV6.totalMinted (src/WorkRegistryV6.sol#137)
+Reentrancy in WorkRegistryV5.resolveDispute(uint256) (src/WorkRegistryV5.sol#358-426):
+	External calls:
+	- _releaseEscrow(d.workId) (src/WorkRegistryV5.sol#406-407)
+		- ! workToken.transfer(w.author,payout) (src/WorkRegistryV5.sol#468-469)
+		- fee > 0 && ! workToken.transfer(owner(),fee) (src/WorkRegistryV5.sol#470-471)
+	- _mintAndPayAuthor(d.workId,p.reward) (src/WorkRegistryV5.sol#407-408)
+		- workToken.mint(address(this),amount) (src/WorkRegistryV5.sol#447-455)
+		- ! workToken.transfer(w.author,payout) (src/WorkRegistryV5.sol#468-469)
+		- fee > 0 && ! workToken.transfer(owner(),fee) (src/WorkRegistryV5.sol#470-471)
+	State variables written after the call(s):
+	- _credit(w.author,winnerHalf) (src/WorkRegistryV5.sol#408-409)
+		- pendingWithdrawals[to] += amount (src/WorkRegistryV5.sol#488-489)
+	WorkRegistryV5.pendingWithdrawals (src/WorkRegistryV5.sol#86-88) can be used in cross function reentrancies:
+	- WorkRegistryV5.pendingWithdrawals (src/WorkRegistryV5.sol#86-88)
+	- _credit(owner(),protocolPool) (src/WorkRegistryV5.sol#409-410)
+		- pendingWithdrawals[to] += amount (src/WorkRegistryV5.sol#488-489)
+	WorkRegistryV5.pendingWithdrawals (src/WorkRegistryV5.sol#86-88) can be used in cross function reentrancies:
+	- WorkRegistryV5.pendingWithdrawals (src/WorkRegistryV5.sol#86-88)
+Reentrancy in WorkRegistryV5.resolveDispute(uint256) (src/WorkRegistryV5.sol#358-426):
+	External calls:
+	- ! workToken.transfer(owner(),amount) (src/WorkRegistryV5.sol#418-419)
+	State variables written after the call(s):
+	- _credit(p.owner,winnerHalf) (src/WorkRegistryV5.sol#422)
+		- pendingWithdrawals[to] += amount (src/WorkRegistryV5.sol#488-489)
+	WorkRegistryV5.pendingWithdrawals (src/WorkRegistryV5.sol#86-88) can be used in cross function reentrancies:
+	- WorkRegistryV5.pendingWithdrawals (src/WorkRegistryV5.sol#86-88)
+	- _credit(owner(),protocolPool) (src/WorkRegistryV5.sol#423)
+		- pendingWithdrawals[to] += amount (src/WorkRegistryV5.sol#488-489)
+	WorkRegistryV5.pendingWithdrawals (src/WorkRegistryV5.sol#86-88) can be used in cross function reentrancies:
+	- WorkRegistryV5.pendingWithdrawals (src/WorkRegistryV5.sol#86-88)
+Reentrancy in WorkRegistryV5.retryMint(uint256) (src/WorkRegistryV5.sol#430-442):
+	External calls:
+	- success = _mintToEscrow(workId,p.reward) (src/WorkRegistryV5.sol#440)
+		- workToken.mint(address(this),amount) (src/WorkRegistryV5.sol#447-455)
+	State variables written after the call(s):
+	- mintFailed[workId] = true (src/WorkRegistryV5.sol#442)
+	WorkRegistryV5.mintFailed (src/WorkRegistryV5.sol#89-90) can be used in cross function reentrancies:
+	- WorkRegistryV5.mintFailed (src/WorkRegistryV5.sol#89-90)
+	- w.escrow = p.reward (src/WorkRegistryV5.sol#441)
+	WorkRegistryV5.works (src/WorkRegistryV5.sol#54-56) can be used in cross function reentrancies:
+	- WorkRegistryV5.submitWork(uint256,string,uint8) (src/WorkRegistryV5.sol#179-188)
+	- WorkRegistryV5.works (src/WorkRegistryV5.sol#54-56)
+Reentrancy in WorkRegistryV6.retryMint(uint256) (src/WorkRegistryV6.sol#573-583):
+	External calls:
+	- success = _mintToEscrow(workId,p.reward) (src/WorkRegistryV6.sol#580)
+		- workToken.mint(address(this),amount) (src/WorkRegistryV6.sol#625-641)
+	State variables written after the call(s):
+	- mintFailed[workId] = true (src/WorkRegistryV6.sol#581)
+	WorkRegistryV6.mintFailed (src/WorkRegistryV6.sol#132) can be used in cross function reentrancies:
+	- WorkRegistryV6.mintFailed (src/WorkRegistryV6.sol#132)
+	- w.escrow = p.reward (src/WorkRegistryV6.sol#582)
+	WorkRegistryV6.works (src/WorkRegistryV6.sol#81-82) can be used in cross function reentrancies:
+	- WorkRegistryV6.submitWork(uint256,string,uint8) (src/WorkRegistryV6.sol#253-273)
+	- WorkRegistryV6.works (src/WorkRegistryV6.sol#81-82)
+Reentrancy in WorkRegistryV5.validateWork(uint256,uint8,uint8,bool) (src/WorkRegistryV5.sol#188-220):
+	External calls:
+	- success = _mintToEscrow(workId,p.reward) (src/WorkRegistryV5.sol#213)
+		- workToken.mint(address(this),amount) (src/WorkRegistryV5.sol#447-455)
+	State variables written after the call(s):
+	- w.escrow = p.reward (src/WorkRegistryV5.sol#214)
+	WorkRegistryV5.works (src/WorkRegistryV5.sol#54-56) can be used in cross function reentrancies:
+	- WorkRegistryV5.submitWork(uint256,string,uint8) (src/WorkRegistryV5.sol#179-188)
+	- WorkRegistryV5.works (src/WorkRegistryV5.sol#54-56)
+Reentrancy in WorkRegistryV6.validateWork(uint256,uint8,uint8,bool) (src/WorkRegistryV6.sol#273-315):
+	External calls:
+	- success = _mintToEscrow(workId,p.reward) (src/WorkRegistryV6.sol#310)
+		- workToken.mint(address(this),amount) (src/WorkRegistryV6.sol#625-641)
+	State variables written after the call(s):
+	- w.escrow = p.reward (src/WorkRegistryV6.sol#311-312)
+	WorkRegistryV6.works (src/WorkRegistryV6.sol#81-82) can be used in cross function reentrancies:
+	- WorkRegistryV6.submitWork(uint256,string,uint8) (src/WorkRegistryV6.sol#253-273)
+	- WorkRegistryV6.works (src/WorkRegistryV6.sol#81-82)
+Reference: https://github.com/crytic/slither/wiki/Detector-Documentation#reentrancy-vulnerabilities-2
+INFO:Detectors:
+Detector: uninitialized-local
+WorkRegistryV6.openDispute(uint256,string).selectedCount (src/WorkRegistryV6.sol#399-400) is a local variable never initialized
+WorkRegistryV5.openDispute(uint256,string).selectedJury (src/WorkRegistryV5.sol#286) is a local variable never initialized
+WorkRegistryV6.resolveDispute(uint256).jurorRewardsPaid (src/WorkRegistryV6.sol#484-485) is a local variable never initialized
+WorkRegistryV6.openDispute(uint256,string).selectedJury (src/WorkRegistryV6.sol#399) is a local variable never initialized
+Reference: https://github.com/crytic/slither/wiki/Detector-Documentation#uninitialized-local-variables
+INFO:Detectors:
+Detector: calls-loop
+WorkRegistryV4._sendEth(address,uint256) (src/WorkRegistryV4.sol#453-460) has external calls inside a loop: (ok,None) = to.call{value: amount}() (src/WorkRegistryV4.sol#457-458)
+	Calls stack containing the loop:
+		WorkRegistryV4.resolveDispute(uint256)
+Reference: https://github.com/crytic/slither/wiki/Detector-Documentation/#calls-inside-a-loop
+INFO:Detectors:
+Detector: reentrancy-benign
+Reentrancy in WorkRegistryV6._mintAndPayAuthor(uint256,uint256) (src/WorkRegistryV6.sol#645-653):
+	External calls:
+	- ! _mintToEscrow(workId,amount) (src/WorkRegistryV6.sol#648-649)
+		- workToken.mint(address(this),amount) (src/WorkRegistryV6.sol#625-641)
+	State variables written after the call(s):
+	- mintFailed[workId] = false (src/WorkRegistryV6.sol#651)
+	- works[workId].escrow = amount (src/WorkRegistryV6.sol#652)
+	- _releaseEscrow(workId) (src/WorkRegistryV6.sol#653)
+		- w.escrow = 0 (src/WorkRegistryV6.sol#663)
+		- w.status = WorkStatusV6.APPROVED (src/WorkRegistryV6.sol#663-664)
+Reentrancy in WorkRegistryV3._mintToEscrow(uint256,uint256) (src/WorkRegistryV3.sol#328-336):
+	External calls:
+	- workToken.mint(address(this),amount) (src/WorkRegistryV3.sol#330-336)
+	State variables written after the call(s):
+	- mintFailed[workId] = true (src/WorkRegistryV3.sol#334)
+Reentrancy in WorkRegistryV4._mintToEscrow(uint256,uint256) (src/WorkRegistryV4.sol#419-426):
+	External calls:
+	- workToken.mint(address(this),amount) (src/WorkRegistryV4.sol#420-426)
+	State variables written after the call(s):
+	- mintFailed[workId] = true (src/WorkRegistryV4.sol#423)
+Reentrancy in WorkRegistryV5._mintToEscrow(uint256,uint256) (src/WorkRegistryV5.sol#445-455):
+	External calls:
+	- workToken.mint(address(this),amount) (src/WorkRegistryV5.sol#447-455)
+	State variables written after the call(s):
+	- mintFailed[workId] = true (src/WorkRegistryV5.sol#451)
+Reentrancy in WorkRegistryV6._mintToEscrow(uint256,uint256) (src/WorkRegistryV6.sol#612-641):
+	External calls:
+	- workToken.mint(address(this),amount) (src/WorkRegistryV6.sol#625-641)
+	State variables written after the call(s):
+	- mintFailed[workId] = true (src/WorkRegistryV6.sol#631)
+	- mintFailed[workId] = true (src/WorkRegistryV6.sol#639-640)
+	- _creditToken(owner(),received) (src/WorkRegistryV6.sol#633-636)
+		- pendingTokenWithdrawals[to] += amount (src/WorkRegistryV6.sol#692)
+Reentrancy in WorkRegistryV4.resolveDispute(uint256) (src/WorkRegistryV4.sol#335-402):
+	External calls:
+	- _sendEth(owner(),stake) (src/WorkRegistryV4.sol#355-356)
+		- (ok,None) = to.call{value: amount}() (src/WorkRegistryV4.sol#457-458)
+	- _sendEth(juror,rewardPerJuror) (src/WorkRegistryV4.sol#360)
+		- (ok,None) = to.call{value: amount}() (src/WorkRegistryV4.sol#457-458)
+	State variables written after the call(s):
+	- isJuror[juror] = false (src/WorkRegistryV4.sol#355)
+	- _slashHalf(w.validatorOf) (src/WorkRegistryV4.sol#383-384)
+		- rep[user] = r - amount (src/WorkRegistryV4.sol#450)
+	- _slashHalf(w.author) (src/WorkRegistryV4.sol#390)
+		- rep[user] = r - amount (src/WorkRegistryV4.sol#450)
+	- _slashHalf(w.validatorOf) (src/WorkRegistryV4.sol#391)
+		- rep[user] = r - amount (src/WorkRegistryV4.sol#450)
+Reentrancy in WorkRegistryV6.resolveDispute(uint256) (src/WorkRegistryV6.sol#467-560):
+	External calls:
+	- _mintAndPayAuthor(d.workId,p.reward) (src/WorkRegistryV6.sol#543-544)
+		- workToken.mint(address(this),amount) (src/WorkRegistryV6.sol#625-641)
+	State variables written after the call(s):
+	- disputeResolved[d.workId] = true (src/WorkRegistryV6.sol#556)
+Reentrancy in WorkRegistryV3.validateWork(uint256,uint8,uint8,bool) (src/WorkRegistryV3.sol#175-205):
+	External calls:
+	- _mintToEscrow(workId,p.reward) (src/WorkRegistryV3.sol#199-200)
+		- workToken.mint(address(this),amount) (src/WorkRegistryV3.sol#330-336)
+	State variables written after the call(s):
+	- rep[w.author] += REP_AUTHOR_OK (src/WorkRegistryV3.sol#200-201)
+	- rep[msg.sender] += REP_VALIDATOR_OK (src/WorkRegistryV3.sol#201)
+Reentrancy in WorkRegistryV4.validateWork(uint256,uint8,uint8,bool) (src/WorkRegistryV4.sol#185-212):
+	External calls:
+	- _mintToEscrow(workId,p.reward) (src/WorkRegistryV4.sol#204-207)
+		- workToken.mint(address(this),amount) (src/WorkRegistryV4.sol#420-426)
+	State variables written after the call(s):
+	- rep[w.author] += REP_AUTHOR_OK (src/WorkRegistryV4.sol#207)
+	- rep[msg.sender] += REP_VALIDATOR_OK (src/WorkRegistryV4.sol#208)
+Reentrancy in WorkRegistryV5.validateWork(uint256,uint8,uint8,bool) (src/WorkRegistryV5.sol#188-220):
+	External calls:
+	- success = _mintToEscrow(workId,p.reward) (src/WorkRegistryV5.sol#213)
+		- workToken.mint(address(this),amount) (src/WorkRegistryV5.sol#447-455)
+	State variables written after the call(s):
+	- rep[w.author] += REP_AUTHOR_OK (src/WorkRegistryV5.sol#215)
+	- rep[msg.sender] += REP_VALIDATOR_OK (src/WorkRegistryV5.sol#215-216)
+Reentrancy in WorkRegistryV6.validateWork(uint256,uint8,uint8,bool) (src/WorkRegistryV6.sol#273-315):
+	External calls:
+	- success = _mintToEscrow(workId,p.reward) (src/WorkRegistryV6.sol#310)
+		- workToken.mint(address(this),amount) (src/WorkRegistryV6.sol#625-641)
+	State variables written after the call(s):
+	- rep[w.author] += REP_AUTHOR_OK (src/WorkRegistryV6.sol#313)
+	- rep[msg.sender] += REP_VALIDATOR_OK (src/WorkRegistryV6.sol#313)
+Reference: https://github.com/crytic/slither/wiki/Detector-Documentation#reentrancy-vulnerabilities-3
+INFO:Detectors:
+Detector: timestamp
+WorkRegistryV2.changeMode(uint256,WorkRegistryV2.ValidationMode) (src/WorkRegistryV2.sol#181-190) uses timestamp for comparisons
+	Dangerous comparisons:
+	- block.timestamp < p.modeChangeUnlock (src/WorkRegistryV2.sol#188-189)
+WorkRegistryV3.finalizeWork(uint256) (src/WorkRegistryV3.sol#210-217) uses timestamp for comparisons
+	Dangerous comparisons:
+	- block.timestamp <= workDisputeWindowEnd[workId] (src/WorkRegistryV3.sol#215-216)
+WorkRegistryV3.openDispute(uint256,string) (src/WorkRegistryV3.sol#220-247) uses timestamp for comparisons
+	Dangerous comparisons:
+	- block.timestamp > workDisputeWindowEnd[workId] (src/WorkRegistryV3.sol#230-232)
+WorkRegistryV3.voteOnDispute(uint256,bool) (src/WorkRegistryV3.sol#247-267) uses timestamp for comparisons
+	Dangerous comparisons:
+	- block.timestamp > d.deadline (src/WorkRegistryV3.sol#253)
+WorkRegistryV3.resolveDispute(uint256) (src/WorkRegistryV3.sol#268-312) uses timestamp for comparisons
+	Dangerous comparisons:
+	- block.timestamp <= d.deadline (src/WorkRegistryV3.sol#272-273)
+WorkRegistryV4.finalizeWork(uint256) (src/WorkRegistryV4.sol#212-219) uses timestamp for comparisons
+	Dangerous comparisons:
+	- block.timestamp <= workDisputeWindowEnd[workId] (src/WorkRegistryV4.sol#215-218)
+WorkRegistryV4.openDispute(uint256,string) (src/WorkRegistryV4.sol#257-301) uses timestamp for comparisons
+	Dangerous comparisons:
+	- block.timestamp > workDisputeWindowEnd[workId] (src/WorkRegistryV4.sol#266-267)
+	- chosenIndices[1] == chosenIndices[0] (src/WorkRegistryV4.sol#291)
+	- chosenIndices[2] == chosenIndices[0] || chosenIndices[2] == chosenIndices[1] (src/WorkRegistryV4.sol#293-294)
+	- chosenIndices[2] == chosenIndices[0] || chosenIndices[2] == chosenIndices[1] (src/WorkRegistryV4.sol#297)
+WorkRegistryV4.commitVote(uint256,bytes32) (src/WorkRegistryV4.sol#302-316) uses timestamp for comparisons
+	Dangerous comparisons:
+	- block.timestamp > d.commitDeadline (src/WorkRegistryV4.sol#309-310)
+WorkRegistryV4.revealVote(uint256,bool,bytes32) (src/WorkRegistryV4.sol#316-335) uses timestamp for comparisons
+	Dangerous comparisons:
+	- block.timestamp <= d.commitDeadline (src/WorkRegistryV4.sol#321)
+	- block.timestamp > d.revealDeadline (src/WorkRegistryV4.sol#322-325)
+WorkRegistryV4.resolveDispute(uint256) (src/WorkRegistryV4.sol#335-402) uses timestamp for comparisons
+	Dangerous comparisons:
+	- block.timestamp <= d.revealDeadline (src/WorkRegistryV4.sol#339-340)
+WorkRegistryV5.finalizeWork(uint256) (src/WorkRegistryV5.sol#220-231) uses timestamp for comparisons
+	Dangerous comparisons:
+	- block.timestamp <= workDisputeWindowEnd[workId] (src/WorkRegistryV5.sol#229-230)
+WorkRegistryV5.openDispute(uint256,string) (src/WorkRegistryV5.sol#267-325) uses timestamp for comparisons
+	Dangerous comparisons:
+	- block.timestamp > workDisputeWindowEnd[workId] (src/WorkRegistryV5.sol#280-281)
+WorkRegistryV5.commitVote(uint256,bytes32) (src/WorkRegistryV5.sol#325-339) uses timestamp for comparisons
+	Dangerous comparisons:
+	- block.timestamp > d.commitDeadline (src/WorkRegistryV5.sol#330-332)
+WorkRegistryV5.revealVote(uint256,bool,bytes32) (src/WorkRegistryV5.sol#339-358) uses timestamp for comparisons
+	Dangerous comparisons:
+	- block.timestamp <= d.commitDeadline (src/WorkRegistryV5.sol#342-344)
+	- block.timestamp > d.revealDeadline (src/WorkRegistryV5.sol#345)
+WorkRegistryV5.resolveDispute(uint256) (src/WorkRegistryV5.sol#358-426) uses timestamp for comparisons
+	Dangerous comparisons:
+	- block.timestamp <= d.revealDeadline (src/WorkRegistryV5.sol#361-362)
+WorkRegistryV6.finalizeWork(uint256) (src/WorkRegistryV6.sol#315-327) uses timestamp for comparisons
+	Dangerous comparisons:
+	- block.timestamp <= workDisputeWindowEnd[workId] (src/WorkRegistryV6.sol#322-325)
+WorkRegistryV6.openDispute(uint256,string) (src/WorkRegistryV6.sol#369-437) uses timestamp for comparisons
+	Dangerous comparisons:
+	- block.timestamp > workDisputeWindowEnd[workId] (src/WorkRegistryV6.sol#390-392)
+WorkRegistryV6.commitVote(uint256,bytes32) (src/WorkRegistryV6.sol#437-451) uses timestamp for comparisons
+	Dangerous comparisons:
+	- block.timestamp > d.commitDeadline (src/WorkRegistryV6.sol#441-443)
+WorkRegistryV6.revealVote(uint256,bool,bytes32) (src/WorkRegistryV6.sol#451-467) uses timestamp for comparisons
+	Dangerous comparisons:
+	- block.timestamp <= d.commitDeadline (src/WorkRegistryV6.sol#455)
+	- block.timestamp > d.revealDeadline (src/WorkRegistryV6.sol#456)
+WorkRegistryV6.resolveDispute(uint256) (src/WorkRegistryV6.sol#467-560) uses timestamp for comparisons
+	Dangerous comparisons:
+	- block.timestamp <= d.revealDeadline (src/WorkRegistryV6.sol#471)
+Reference: https://github.com/crytic/slither/wiki/Detector-Documentation#block-timestamp
+INFO:Detectors:
+Detector: costly-loop
+WorkRegistryV4._removeJuror(address) (src/WorkRegistryV4.sol#242-252) has costly operations inside a loop:
+	- activeJurors.pop() (src/WorkRegistryV4.sol#249-251)
+	Calls stack containing the loop:
+		WorkRegistryV4.resolveDispute(uint256)
+WorkRegistryV5._removeJuror(address) (src/WorkRegistryV5.sol#253-264) has costly operations inside a loop:
+	- activeJurors.pop() (src/WorkRegistryV5.sol#260-263)
+	Calls stack containing the loop:
+		WorkRegistryV5.resolveDispute(uint256)
+WorkRegistryV6._removeJuror(address) (src/WorkRegistryV6.sol#354-364) has costly operations inside a loop:
+	- activeJurors.pop() (src/WorkRegistryV6.sol#361)
+	Calls stack containing the loop:
+		WorkRegistryV6.resolveDispute(uint256)
+Reference: https://github.com/crytic/slither/wiki/Detector-Documentation#costly-operations-inside-a-loop
+INFO:Detectors:
+Detector: cyclomatic-complexity
+WorkRegistryV2.validateWork(uint256,uint8,uint8,bool) (src/WorkRegistryV2.sol#213-285) has a high cyclomatic complexity (18).
+WorkRegistryV5.openDispute(uint256,string) (src/WorkRegistryV5.sol#267-325) has a high cyclomatic complexity (14).
+WorkRegistryV6.openDispute(uint256,string) (src/WorkRegistryV6.sol#369-437) has a high cyclomatic complexity (17).
+Reference: https://github.com/crytic/slither/wiki/Detector-Documentation#cyclomatic-complexity
+INFO:Detectors:
+Detector: low-level-calls
+Low level call in WorkRegistryV2.slashValidator(address,uint256,uint256) (src/WorkRegistryV2.sol#124-143):
+	- (ok,None) = address(treasury).call{value: _ethSlash}() (src/WorkRegistryV2.sol#141-142)
+Low level call in WorkRegistryV2.validateWork(uint256,uint8,uint8,bool) (src/WorkRegistryV2.sol#213-285):
+	- (ok,None) = address(w.author).call{value: dep}() (src/WorkRegistryV2.sol#270-271)
+	- (ok_scope_0,None) = address(treasury).call{value: dep}() (src/WorkRegistryV2.sol#282)
+Low level call in WorkRegistryV3._sendEth(address,uint256) (src/WorkRegistryV3.sol#365-370):
+	- (ok,None) = to.call{value: amount}() (src/WorkRegistryV3.sol#368-369)
+Low level call in WorkRegistryV4._sendEth(address,uint256) (src/WorkRegistryV4.sol#453-460):
+	- (ok,None) = to.call{value: amount}() (src/WorkRegistryV4.sol#457-458)
+Low level call in WorkRegistryV5.withdraw() (src/WorkRegistryV5.sol#489-501):
+	- (ok,None) = msg.sender.call{value: amount}() (src/WorkRegistryV5.sol#497-499)
+Low level call in WorkRegistryV6.withdraw() (src/WorkRegistryV6.sol#699-710):
+	- (ok,None) = msg.sender.call{value: amount}() (src/WorkRegistryV6.sol#706)
+Reference: https://github.com/crytic/slither/wiki/Detector-Documentation#low-level-calls
+INFO:Detectors:
+Detector: naming-convention
+Parameter WorkRegistryV2.setToken(address)._token (src/WorkRegistryV2.sol#92) is not in mixedCase
+Parameter WorkRegistryV2.setTreasury(address)._treasury (src/WorkRegistryV2.sol#98) is not in mixedCase
+Parameter WorkRegistryV2.setDepositAmount(uint256)._amount (src/WorkRegistryV2.sol#104) is not in mixedCase
+Parameter WorkRegistryV2.setRewardPerWork(uint256)._amount (src/WorkRegistryV2.sol#109) is not in mixedCase
+Parameter WorkRegistryV2.grantRep(address,uint256)._account (src/WorkRegistryV2.sol#121) is not in mixedCase
+Parameter WorkRegistryV2.grantRep(address,uint256)._amount (src/WorkRegistryV2.sol#121) is not in mixedCase
+Parameter WorkRegistryV2.slashValidator(address,uint256,uint256)._validator (src/WorkRegistryV2.sol#124-125) is not in mixedCase
+Parameter WorkRegistryV2.slashValidator(address,uint256,uint256)._repSlash (src/WorkRegistryV2.sol#126-127) is not in mixedCase
+Parameter WorkRegistryV2.slashValidator(address,uint256,uint256)._ethSlash (src/WorkRegistryV2.sol#127) is not in mixedCase
+Parameter WorkRegistryV2.registerProject(string,string,WorkRegistryV2.ValidationMode,uint16)._name (src/WorkRegistryV2.sol#145) is not in mixedCase
+Parameter WorkRegistryV2.registerProject(string,string,WorkRegistryV2.ValidationMode,uint16)._metadataURI (src/WorkRegistryV2.sol#145-147) is not in mixedCase
+Parameter WorkRegistryV2.registerProject(string,string,WorkRegistryV2.ValidationMode,uint16)._mode (src/WorkRegistryV2.sol#149) is not in mixedCase
+Parameter WorkRegistryV2.registerProject(string,string,WorkRegistryV2.ValidationMode,uint16)._feeBps (src/WorkRegistryV2.sol#149-150) is not in mixedCase
+Parameter WorkRegistryV2.addValidator(uint256,address)._projectId (src/WorkRegistryV2.sol#164-165) is not in mixedCase
+Parameter WorkRegistryV2.addValidator(uint256,address)._validator (src/WorkRegistryV2.sol#165) is not in mixedCase
+Parameter WorkRegistryV2.removeValidator(uint256,address)._projectId (src/WorkRegistryV2.sol#174) is not in mixedCase
+Parameter WorkRegistryV2.removeValidator(uint256,address)._validator (src/WorkRegistryV2.sol#174-175) is not in mixedCase
+Parameter WorkRegistryV2.changeMode(uint256,WorkRegistryV2.ValidationMode)._projectId (src/WorkRegistryV2.sol#181) is not in mixedCase
+Parameter WorkRegistryV2.changeMode(uint256,WorkRegistryV2.ValidationMode)._newMode (src/WorkRegistryV2.sol#181-182) is not in mixedCase
+Parameter WorkRegistryV2.submitWork(uint256,bytes32,string)._projectId (src/WorkRegistryV2.sol#191) is not in mixedCase
+Parameter WorkRegistryV2.submitWork(uint256,bytes32,string)._hash (src/WorkRegistryV2.sol#191) is not in mixedCase
+Parameter WorkRegistryV2.submitWork(uint256,bytes32,string)._uri (src/WorkRegistryV2.sol#191-192) is not in mixedCase
+Parameter WorkRegistryV2.validateWork(uint256,uint8,uint8,bool)._workId (src/WorkRegistryV2.sol#213-214) is not in mixedCase
+Parameter WorkRegistryV2.validateWork(uint256,uint8,uint8,bool)._complexity (src/WorkRegistryV2.sol#214) is not in mixedCase
+Parameter WorkRegistryV2.validateWork(uint256,uint8,uint8,bool)._quality (src/WorkRegistryV2.sol#215) is not in mixedCase
+Parameter WorkRegistryV2.validateWork(uint256,uint8,uint8,bool)._approve (src/WorkRegistryV2.sol#215) is not in mixedCase
+Reference: https://github.com/crytic/slither/wiki/Detector-Documentation#conformance-to-solidity-naming-conventions
+INFO:Slither:. analyzed (29 contracts with 102 detectors), 101 result(s) found
