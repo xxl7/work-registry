@@ -1,0 +1,100 @@
+# NEXT_STEPS — план продолжения (для нового сеанса)
+
+> Репо: `C:\Users\Gringo\Desktop\work-registry-v2`, ветка `v6-final-audit`.
+> Прочитай сначала `PROTOCOL.md` — там полная история кампании тестирования V6.11.
+
+## Где мы находимся (сделано)
+
+**Контракт.** V6.11 (`src/WorkRegistryV6.sol`) задеплоен и верифицирован на
+Sepolia. Реестр: `0x50121a8d13D3fDc6bb4822Ec8CB7A02477F8dAC3`. Токен:
+`0xAa6ADC0FCF31084D3aaC60E88B35287649844c01` (constructor: admin=`0x5735…D61`,
+vesting=`0x52932964b54e9B61b6E753e228b422493Ea087A6`). Owner: `0x5735…D61` (EOA).
+Локальный билд = on-chain байт-в-байт (после подстановки immutable `0xAa6A…`).
+`disputeCount()=0` — реестр девственно чистый.
+
+**Качество.** 123 теста PASS, slither без критики, инвариант pause-матрицы
+(100k вызовов), fork-smoke против живого кода, E2E полного цикла с exact
+solvency, pause/unpause владельцем on-chain, фронт проверен с MetaMask.
+
+**Коммиты сессии:** `0ef093f` контракт+тесты, `1250a42` фронт, `593a73c`
+deploy log + slither, `b8d59aa` fork-smoke, `9e4158f` PROTOCOL.md.
+
+## Что нужно сделать (mainnet-подготовка)
+
+### 1. Быстрый косметический коммит (15 мин)
+
+`forge fmt --check` показывает расхождения в тестах/скриптах.
+Команда: `forge fmt`, затем `git add -A && git commit -m "style: forge fmt"`.
+Убедиться, что `forge test` после этого зелёный (форматирование не должно
+трогать логику).
+
+### 2. Owner → Safe + Timelock (первый приоритет)
+
+Сейчас owner — EOA `0x5735…D61`: потеря ключа = потеря контракта,
+а pause/unpause/grantRep висят на одном ключе.
+
+Пошагово:
+1. Развернуть Safe (сначала на Sepolia!): apps.safe.global, threshold 2-of-3
+   (минимум), владельцы — один из них `0x5735…D61`.
+2. `cast send 0x5012… "transferOwnership(address)" <SAFE>` с текущего EOA.
+3. Прогнать через Safe UI: pause → check → unpause (те же проверки из
+   PROTOCOL.md этапа 6, но подписи собирает Safe).
+4. Обновить фронт: у ethers.js подпись уйдёт через Safe SDK/wallet — проверить,
+   что `sendTx` в `index.html` корректно работает с Safe (лучше добавить
+   поддержку Safe App Provider).
+5. Только после этого повторить на mainnet.
+6. Опционально Timelock между Safe и контрактом (delay 24-48h) для
+   owner-функций — дороже в поддержке, решение принять.
+
+### 3. VRF для `_seed()` (второй приоритет)
+
+Абстракция готова: `_seed()` virtual, единственный `blockhash` в контракте,
+тестовый override уже есть (`SeedOverrideRegistry` в тестах).
+
+Пошагово:
+1. Новый контракт `SeedVRFRegistry is WorkRegistryV6` — override `_seed()`,
+   requestId/subscriptionId из конструктора (Chainlink VRF v2.5, Sepolia:
+   coordinator 0x8103b0a8A00be5002BCf5ccCe5a497334a778a3f, subId создать в
+   console.chain.link, fund LINK-ом).
+2. Тесты: override даёт другой seed, но матрица паузы/жюри не меняется —
+   можно переиспользовать существующие сюиты, наследовав их.
+3. **Новый деплой реестра** → новый адрес → обновить `CONTRACT_ADDRESS` в
+   `index.html` → прогнать fork-smoke.
+4. НЕ спешить убирать blockhash-ветку: VRF-фоллбэк при неуплате LINK.
+
+### 4. Решение по UUPS-прокси (архитектурное)
+
+Вариант A: без прокси — каждая версия = новый деплой + миграция данных
+(сейчас проект 0 тестовый, мигрировать нечего — можно стартовать с чистого
+реестра на mainnet). Дешевле, проще аудит.
+Вариант B: UUPS — апгрейд без смены адреса, но: +8KB байткода (лимит уже
+поджимает: запас 2 623 B), сложнее аудит, риск admin-ключа.
+Рекомендация: для mainnet v1 — вариант A (чистый деплой), UUPS отложить
+до реальной потребности в миграциях. Записать решение сюда.
+
+### 5. Чистый mainnet-деплой (после 2-4)
+
+1. Создать ветку `mainnet`, `.env.mainnet` (в git не попадает).
+2. RPC mainnet (не publicnode — у него проблемы с block-number; Erigon
+   локальный на `:8545` — годится, он же mainnet).
+3. Деплой: `forge script script/DeployV6.s.sol --rpc-url <mainnet> --broadcast --slow`.
+4. Сразу после деплоя: owner → Safe (п.2), MINTER hygiene (скрипт делает),
+   верификация, обновление фронт-конфига.
+5. Проверки из PROTOCOL.md этапов 4-6 — только чтение + pause-цикл.
+
+### 6. Гигиена
+
+- Приватные ключи — только в `.env*` (gitignored), не в чатах/скриншотах.
+- `slither-v6-report.txt` перегенерировать перед каждым следующим деплоем.
+- Порт 8545 занят локальным Erigon mainnet — форки Foundry поднимать на 8546+.
+- RPC Sepolia: publicnode рабочий, но кривой `eth_blockNumber`; Tenderly
+  gateway стабильнее. drpc/rpc2.sepolia.org — не использовать.
+
+## Контактные точки для нового сеанса
+
+- Foundry: `C:\Users\Gringo\.foundry\bin` (не в PATH — добавлять к $env:Path).
+- Python: 3.13, slither 0.11.6 установлен в Roaming Scripts
+  (`& "$env:APPDATA\Python\Python313\Scripts\slither.exe"`).
+- Windows-консоль глючит на кириллице (interleaved вывод) — верить
+  структурным проверкам (python/grep), а не «увиденному».
+- Etherscan API ключ — в `.env` (ETHERSCAN_API_KEY).
