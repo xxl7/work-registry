@@ -21,12 +21,13 @@ deploy log + slither, `b8d59aa` fork-smoke, `9e4158f` PROTOCOL.md.
 
 ## Что нужно сделать (mainnet-подготовка)
 
-### 1. Быстрый косметический коммит (15 мин)
+### 1. ✅ Быстрый косметический коммит — сделано 2026-12-04 (`ebc8d5d`)
 
-`forge fmt --check` показывает расхождения в тестах/скриптах.
-Команда: `forge fmt`, затем `git add -A && git commit -m "style: forge fmt"`.
-Убедиться, что `forge test` после этого зелёный (форматирование не должно
-трогать логику).
+`forge fmt` по 13 файлам. Поправка к PROTOCOL.md: расхождения были не только
+в тестах/скриптах — src (V2–V6, WorkToken) тоже. Байткод не тронут: V6 runtime
+21 953 B (запас 2 623 B), WorkToken 5 649 B — как было.
+Проверено: `forge fmt --check` чистый; 123 теста PASS; fork-сьют 4/4 PASS
+на anvil-форке Sepolia (publicnode, блок 12267684).
 
 ### 2. Owner → Safe + Timelock (первый приоритет)
 
