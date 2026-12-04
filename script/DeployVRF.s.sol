@@ -15,7 +15,10 @@ interface IVRFCoordinatorV2_5Sub {
 ///        PRIVATE_KEY     — broadcaster (через --private-key в команде);
 ///        SAFE/OWNER_ADDR — owner нового реестра (принято: Safe 2-of-3!);
 ///        WORK_TOKEN      — существующий токен (переиспользуем 0xAa6A…);
-///        VRF_SUB_FUND    — стартовый нативный баланс подписки (дефолт 0.1 ether).
+///        VRF_SUB_FUND    — стартовый нативный баланс подписки (дефолт 0.1 ether);
+///        VRF_SUB_ID      — ОПЦИОНАЛЬНО: уже созданная подписка (например,
+///                          отдельным cast send createSubscription) — тогда
+///                          создание пропускается и используется этот subId.
 ///      Один запуск = вся связка в одной broadcast-транзакции:
 ///        createSubscription() -> деплой SeedVRFRegistry(owner=SAFE, subId)
 ///        -> addConsumer -> fundSubscriptionWithNative.
@@ -41,9 +44,15 @@ contract DeployVRF is Script {
 
         vm.startBroadcast();
 
-        // 1. Подписка v2.5 (uint256 subId).
-        uint256 subId = IVRFCoordinatorV2_5Sub(COORDINATOR).createSubscription();
-        console.log("VRF subscription created:", subId);
+        // 1. Подписка v2.5 (uint256 subId). Если VRF_SUB_ID задан — подписка
+        //    уже существует (например, создана отдельным cast send).
+        uint256 subId = vm.envOr("VRF_SUB_ID", uint256(0));
+        if (subId == 0) {
+            subId = IVRFCoordinatorV2_5Sub(COORDINATOR).createSubscription();
+            console.log("VRF subscription created:", subId);
+        } else {
+            console.log("VRF subscription (existing):", subId);
+        }
 
         // 2. Реестр: owner = Safe с рождения, subId вшит immutable.
         SeedVRFRegistry registry = new SeedVRFRegistry(workToken, safe, COORDINATOR, subId, KEY_HASH, NATIVE_PAYMENT);
