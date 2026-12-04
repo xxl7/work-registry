@@ -7,13 +7,14 @@ import {WorkToken} from "../../src/WorkToken.sol";
 
 // Fork-smoke against LIVE Sepolia state:
 //   anvil --fork-url https://ethereum-sepolia-rpc.publicnode.com
-//   forge test --match-contract ForkSmokeTest --fork-url http://localhost:8545
-// Pranks of the real owner are legal: fork state is local, nothing is
-// broadcast, so owner ops (pause/unpause) run without the real key.
+//   forge test --match-contract ForkSmokeTest --fork-url http://localhost:8546
+// Pranks of the Safe are legal: fork state is local, nothing is broadcast.
+// Registry owner is the 2-of-3 Safe; a prank from the Safe address reproduces
+// exactly what execTransaction does (call with msg.sender = Safe).
 contract ForkSmokeTest is Test {
     WorkRegistryV6 constant registry = WorkRegistryV6(0x50121a8d13D3fDc6bb4822Ec8CB7A02477F8dAC3);
     WorkToken constant token = WorkToken(0xAa6ADC0FCF31084D3aaC60E88B35287649844c01);
-    address constant OWNER = 0x5735b6632E89078A44f70e88233D5430E2a55D61;
+    address constant SAFE = 0x4C6E76a56051a2E10a3aA008D98bcf53908A354a;
 
     bytes4 constant ENFORCED_PAUSE = bytes4(keccak256("EnforcedPause()"));
 
@@ -25,7 +26,7 @@ contract ForkSmokeTest is Test {
         assertTrue(address(registry).code.length > 0, "no registry code");
         assertTrue(address(token).code.length > 0, "no token code");
         assertEq(address(registry.workToken()), address(token), "token link");
-        assertEq(registry.owner(), OWNER, "owner");
+        assertEq(registry.owner(), SAFE, "owner");
         assertFalse(registry.paused(), "not paused on live state");
         assertEq(registry.disputeCount(), 0, "fresh registry: no disputes");
         assertEq(registry.JUROR_STAKE(), 0.5 ether, "JUROR_STAKE");
@@ -35,8 +36,8 @@ contract ForkSmokeTest is Test {
 
     // V6.11 getters answer on live code and never revert.
     function testFork_CommitRevealGetters() public view {
-        assertEq(registry.commits(0, OWNER), bytes32(0), "empty commit");
-        assertFalse(registry.revealed(0, OWNER), "not revealed");
+        assertEq(registry.commits(0, SAFE), bytes32(0), "empty commit");
+        assertFalse(registry.revealed(0, SAFE), "not revealed");
     }
 
     // Full pause matrix on live bytecode: incoming must revert with
@@ -44,12 +45,12 @@ contract ForkSmokeTest is Test {
     function testFork_PauseMatrix() public {
         assertFalse(registry.paused(), "precondition: not paused");
 
-        vm.prank(OWNER);
+        vm.prank(SAFE);
         registry.pause();
         assertTrue(registry.paused(), "paused after pause()");
 
         vm.expectRevert();
-        vm.prank(OWNER);
+        vm.prank(SAFE);
         registry.pause(); // second pause reverts (whenNotPaused on pause)
 
         // (1) incoming must revert with EnforcedPause
@@ -67,12 +68,12 @@ contract ForkSmokeTest is Test {
         }
 
         // --- unpause ---
-        vm.prank(OWNER);
+        vm.prank(SAFE);
         registry.unpause();
         assertFalse(registry.paused(), "unpaused");
 
         vm.expectRevert();
-        vm.prank(OWNER);
+        vm.prank(SAFE);
         registry.unpause(); // unpause while not paused reverts
 
         // after unpause, incoming reverts for any reason EXCEPT pause
