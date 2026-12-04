@@ -2,6 +2,7 @@
 pragma solidity 0.8.24;
 
 import "forge-std/Test.sol";
+import {console2} from "forge-std/console2.sol";
 import "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
 import "../src/WorkToken.sol";
@@ -67,7 +68,7 @@ contract SeedOverrideRegistry is WorkRegistryV6 {
     }
 }
 
-contract WorkRegistryV6Test is Test {
+abstract contract WorkRegistryV6Harness is Test {
     WorkToken token;
     WorkRegistryV6 registry;
 
@@ -84,9 +85,9 @@ contract WorkRegistryV6Test is Test {
     uint256 constant DEPOSIT = 0.001 ether;
     uint16 constant FEE_BPS = 200;
 
-    function setUp() public {
+    function setUp() public virtual {
         token = new WorkToken(address(this), address(this));
-        registry = new WorkRegistryV6(address(token), address(this));
+        registry = _newRegistry();
 
         token.transfer(projectOwner, 1_000_000 ether);
         vm.prank(projectOwner);
@@ -126,6 +127,12 @@ contract WorkRegistryV6Test is Test {
     // ------------------------------------------------------------------
     // Хелперы
     // ------------------------------------------------------------------
+    /// @dev Фабрика реестра: сабклассы (SeedVRF-сьют) подменяют реализацию,
+    ///      наследуя все тесты без дублирования setUp.
+    function _newRegistry() internal virtual returns (WorkRegistryV6 r) {
+        r = new WorkRegistryV6(address(token), address(this));
+    }
+
     function _project(uint256 reward) internal returns (uint256 pid) {
         vm.prank(projectOwner);
         pid = registry.registerProject(reward, DEPOSIT, FEE_BPS);
@@ -154,7 +161,7 @@ contract WorkRegistryV6Test is Test {
 
     /// @dev Перед открытием спора прокручиваем блоки: арбитры должны были
     ///      вступить до момента openDispute (защита от post-seed grind).
-    function _open(uint256 wid, uint256 pid, address who) internal returns (uint256 did) {
+    function _open(uint256 wid, uint256 pid, address who) internal virtual returns (uint256 did) {
         uint256 dep = registry.disputeDeposit(pid);
         vm.roll(block.number + 10);
         vm.prank(who);
@@ -165,7 +172,7 @@ contract WorkRegistryV6Test is Test {
         return keccak256(abi.encodePacked(supportAuthor, salt, disputeId, juror));
     }
 
-    function _assign(uint256 did) internal {
+    function _assign(uint256 did) internal virtual {
         uint256 seedBlock = registry.disputeSeedBlock(did);
         vm.roll(seedBlock + 1);
         vm.setBlockhash(seedBlock, keccak256(abi.encodePacked("seed", did)));
@@ -222,7 +229,9 @@ contract WorkRegistryV6Test is Test {
             registry.finalizeDispute(did);
         }
     }
+}
 
+contract WorkRegistryV6Test is WorkRegistryV6Harness {
     // ------------------------------------------------------------------
     // H-3: депозит возвращается при approve, rep — только при finalize
     // ------------------------------------------------------------------

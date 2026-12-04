@@ -73,21 +73,63 @@ deploy log + slither, `b8d59aa` fork-smoke, `9e4158f` PROTOCOL.md.
    таймлок 2 дня, owner-поверхность минимальна. Вернуться к вопросу, если
    в будущих версиях появятся параметрические owner-функции.
 
-### 3. VRF для `_seed()` (второй приоритет)
+### 3. VRF для `_seed()` (второй приоритет) — v2.5, реализовано в коде ✅ (2026-12-04)
 
-Абстракция готова: `_seed()` virtual, единственный `blockhash` в контракте,
-тестовый override уже есть (`SeedOverrideRegistry` в тестах).
+**Факты (проверены по цепочке и Etherscan, не по памяти):**
+- Старый план («Sepolia coordinator 0x8103b0a8…») — мёртвый путь: это Goerli-адрес,
+  кода нет нигде; VRF v2 отключается в 11.2026. Первые проверки «нет кода на
+  Sepolia» шли по неверным адресам из памяти — правильные адреса живы.
+- **Live на Sepolia (VRF v2.5)**: Coordinator
+  `0x9DdfaCa8183c41ad55329BdeeD9F6A8d53168B1B` (24 094 B кода, верифицирован),
+  LINK `0x779877A7B0D9E8603169DdbD7836e478b4624789` (символ LINK),
+  keyHash 500 gwei `0x787d74caea10b2b357790d5b5247c2f63d1d91572a9846f780606e4d953677ae`
+  (из live-доков). У v2.5 subId — **uint256**, extraArgs кодирует nativePayment;
+  есть `fundSubscriptionWithNative` — в тестнете можно платить ETH, LINK-кран
+  не обязателен.
+- Контракты v2.5 живут в отдельном репо **chainlink-evm** (в монорепо
+  smartcontractkit/chainlink их больше нет). Либа: submodule
+  `lib/chainlink-evm` @ `86aa5a1d` (пин официального foundry-starter-kit) +
+  `lib/openzeppelin-contracts-4.9.6` (мок тянет OZ-пин). Ремаппинги —
+  `remappings.txt`.
 
-Пошагово:
-1. Новый контракт `SeedVRFRegistry is WorkRegistryV6` — override `_seed()`,
-   requestId/subscriptionId из конструктора (Chainlink VRF v2.5, Sepolia:
-   coordinator 0x8103b0a8A00be5002BCf5ccCe5a497334a778a3f, subId создать в
-   console.chain.link, fund LINK-ом).
-2. Тесты: override даёт другой seed, но матрица паузы/жюри не меняется —
-   можно переиспользовать существующие сюиты, наследовав их.
-3. **Новый деплой реестра** → новый адрес → обновить `CONTRACT_ADDRESS` в
-   `index.html` → прогнать fork-smoke.
-4. НЕ спешить убирать blockhash-ветку: VRF-фоллбэк при неуплате LINK.
+**Сделано:**
+- `src/SeedVRFRegistry.sol` (наследник WorkRegistryV6): запрос v2.5
+  (`requestRandomWords(RandomWordsRequest)`, константы extraArgs LINK/native),
+  колбэк `rawFulfillRandomWords` с guard'ом координатора (базу
+  VRFConsumerBaseV2Plus НЕ наследуем — её ConfirmedOwner конфликтует с OZ
+  Ownable; скопирован 10-строчный guard). Политика seed'а: слово VRF
+  актуального раунда; запрос в полёте/не сделан → `PendingVrfSeed`; неудача
+  запроса (нет средств/consumer не добавлен) → фоллбэк `blockhash` как в
+  V6.11. Запрос — permissionless `ensureVrfSeed(did)` ОТДЕЛЬНОЙ транзакцией:
+  (1) запись переживает реверт assignJury, (2) оплата VRF не тратится на
+  споры, закрытые до assignJury, (3) обход solc-бага 0.8.24 (super-вызовы
+  внешних функций с calldata-параметрами не резолвятся, error 9582).
+  Апелляция НЕ переопределяется: раунд отслеживается `vrfRoundOf` — старый
+  seed stale после апелляции. Базовый V6.11 — байт-в-байт нетронут (хэш
+  артефакта совпадает с досейссионным).
+- Тесты на **официальном VRFCoordinatorV2_5Mock** (chainlink-evm):
+  `SeedVRFInheritanceTest` — 69 базовых тестов целиком (харнесс-рефакторинг:
+  тесты в `WorkRegistryV6Test`, хелперы в абстрактном `WorkRegistryV6Harness`;
+  `_assign`-override сам добывает слово после апелляций/переоткрытий) —
+  **69/69 PASS**: матрица паузы/жюри/экономики не зависит от источника seed'а;
+  `SeedVRFSpecificTest` — 9 целевых тестов (VRF-слово, pending→реверт→fulfill,
+  фоллбэк при неудаче запроса, AlreadyRequested, апелляция=новый раунд, гард
+  колбэка, слово 0→1, требование ensure, нативная оплата) — **9/9 PASS**.
+- Размеры: SeedVRFRegistry runtime **23 643 B**, запас EIP-170 **933 B**
+  (влезает; тоньше базы — 2 623 B — следить при развитии). Slither по
+  `src/SeedVRFRegistry.sol`: HIGH/MEDIUM нет (INFO: reentrancy на доверенный
+  immutable-координатор, strict-equality в AlreadyRequested) —
+  `slither-seedvrf-report.txt`.
+
+**Осталось (live-часть):**
+1. Создать подписку v2.5 на Sepolia: можно on-chain через cast от owner-EOA —
+   `createSubscription()` на координаторе → `addConsumer(subId, <registry>)` →
+   `fundSubscriptionWithNative{value}(subId)`; UI vrf.chain.link — альтернатива.
+2. Задеплоить SeedVRFRegistry (nativePayment=true — проще в тестнете), обновить
+   `CONTRACT_ADDRESS` в `index.html`, прогнать fork-smoke, провести
+   ensure→fulfill→assign на живом координаторе.
+3. НЕ убирать blockhash-фоллбэк: он страхует споры, если подписка осушена
+   между запросом и исполнением (тогда окно SeedExpired → cancel → переоткрытие).
 
 ### 4. Решение по UUPS-прокси — РЕШЕНО 2026-12-04: вариант A (без прокси)
 
