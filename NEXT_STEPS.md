@@ -49,6 +49,18 @@ deploy log + slither, `b8d59aa` fork-smoke, `9e4158f` PROTOCOL.md.
    unpause `0x3f4ba83a` на реестре), те же проверки, что в PROTOCOL.md этапа 6.
 2. Обновить фронт: `sendTx` в `index.html` должен работать через Safe
    (Safe App Provider / подтверждения через Safe UI).
+   → Реализовано 2026-12-04: в `index.html` добавлен ленивый CDN-загрузчик
+   `safe-apps-sdk@9.1.0` + `safe-apps-provider@0.18.6` (esm.sh, фоллбэк
+   jsdelivr); `connectWallet()` детектит Safe-iframe (`window.parent !==
+   window`), делает `safe.getInfo()` с таймаутом 2.5 c, строит
+   `ethers.BrowserProvider(SafeAppProvider(safeInfo, sdk))` — userAddress =
+   адрес Safe, все `sendTx` уходят в очередь 2-of-3, `tx.wait()` ждёт
+   синтетический receipt. Фоллбэк на MetaMask сохранён. Для standalone
+   (owner ≠ пользователь, owner — контракт) показывается подсказка со
+   ссылкой в Safe UI (`safeOwnerHint`). Проверено: CDN-модули грузятся,
+   standalone-путь не сломан, таймаут-фоллбэк не зависает (iframe-тест).
+   Осталось: живой прогон как Safe App (Apps → My custom apps →
+   `http://localhost:8080`).
 3. Обновить fork-тесты: registry.owner теперь Safe — `testFork_RegistryLinkage`
    ожидает OWNER-EOA и `vm.prank(OWNER)` для паузы → заменить на SAFE.
 4. Только после этого повторить схему на mainnet.

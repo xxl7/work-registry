@@ -6,6 +6,31 @@
     <title>WorkRegistry V6.10.1 | Web3 Contribution Protocol</title>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
     <script src="https://cdnjs.cloudflare.com/ajax/libs/ethers/6.7.0/ethers.umd.min.js"></script>
+    <script type="module">
+        // Safe App SDK: нужен только когда страница открыта внутри Safe{Wallet}
+        // (iframe, Safe App). Загружаем лениво с CDN; в standalone-режиме
+        // недоступность CDN ничего не ломает.
+        async function loadSafeSdk() {
+            const sdks = [
+                "https://esm.sh/@safe-global/safe-apps-sdk@9.1.0",
+                "https://cdn.jsdelivr.net/npm/@safe-global/safe-apps-sdk@9.1.0/+esm"
+            ];
+            const provs = [
+                "https://esm.sh/@safe-global/safe-apps-provider@0.18.6",
+                "https://cdn.jsdelivr.net/npm/@safe-global/safe-apps-provider@0.18.6/+esm"
+            ];
+            for (const u of sdks) {
+                try { window.SafeAppsSDK = (await import(u)).default; break; } catch (e) { }
+            }
+            for (const u of provs) {
+                try { window.SafeAppProvider = (await import(u)).SafeAppProvider; break; } catch (e) { }
+            }
+            if (!window.SafeAppsSDK || !window.SafeAppProvider) {
+                console.warn("Safe Apps SDK/provider недоступны — Safe-режим отключён, MetaMask-путь не затронут");
+            }
+        }
+        loadSafeSdk();
+    </script>
     <style>
         :root {
             --bg: #04111d; --card-bg: #162636; --accent: #2081e2; --accent-hover: #1868b7;
@@ -212,6 +237,10 @@
                 <button class="btn-action hidden" id="withdrawTokenBtn" onclick="doWithdrawToken()" data-i18n="withdraw_token">Вывести WORK</button>
             </div>
 
+            <div class="panel hidden" id="safeOwnerHint">
+                <div class="small" id="safeOwnerHintText"></div>
+            </div>
+
             <div class="panel hidden" id="ownerPanel">
                 <h2 data-i18n="owner_panel">Owner</h2>
 
@@ -334,6 +363,7 @@
                 load_saved: "Загрузить сохранённое", reveal_btn: "Reveal", hash_ok: "Хеш совпадает ✔", hash_bad: "Хеш НЕ совпадает ✖",
                 cancel_pending_work: "Отменить PENDING", approve_first: "Сначала approve WORK",
                 eta: "ETA:", eta_ready: "готово к execute", no_pending: "нет очереди", owner_hint: "owner-функции — напрямую из MetaMask",
+                safe_mode: "Safe-режим (мультисиг)", safe_owner_hint: "owner-функции управляются Safe-мультисигом",
                 approve_work: "Согласовать", revoke_hint: "Отозвать подпись",
                 rep_too_low: "REP < 50", low_eth_warn: "мало ETH для стейка", is_juror_short: "уже арбитр",
                 paused_badge: "КОНТРАКТ НА ПАУЗЕ", pause_btn: "Пауза", unpause_btn: "Снять паузу",
@@ -378,6 +408,7 @@
                 load_saved: "Load saved", reveal_btn: "Reveal", hash_ok: "Hash matches ✔", hash_bad: "Hash mismatch ✖",
                 cancel_pending_work: "Cancel PENDING", approve_first: "Approve WORK first",
                 eta: "ETA:", eta_ready: "ready to execute", no_pending: "no queued grant", owner_hint: "owner functions — directly from MetaMask",
+                safe_mode: "Safe mode (multisig)", safe_owner_hint: "owner functions are governed by the Safe multisig",
                 approve_work: "Approve", revoke_hint: "Revoke approval",
                 rep_too_low: "REP < 50", low_eth_warn: "not enough ETH for stake", is_juror_short: "already a juror",
                 paused_badge: "CONTRACT PAUSED", pause_btn: "Pause", unpause_btn: "Unpause",
@@ -507,6 +538,9 @@
         let MAX_APPEALS = 2n;
         let chainId = "11155111";
         let isOwnerUser = false;
+        let safeMode = false;   // страница открыта как Safe App (внутри Safe{Wallet})
+        let safeSdk = null;
+        let safeInfo = null;
         let isJurorUser = false;
         let isPaused = false;
         let txInFlight = false;
@@ -648,6 +682,33 @@
 
         // ===================== ПОДКЛЮЧЕНИЕ =====================
         async function connectWallet() {
+            // Safe App context: страница открыта внутри Safe{Wallet} (iframe).
+            // Подключённым адресом становится сам Safe; все sendTx уходят в
+            // очередь мультисига (2-of-3), ethers.wait() дождётся исполнения
+            // через синтетический receipt SafeAppProvider.
+            if (window.parent !== window && window.SafeAppsSDK && window.SafeAppProvider && !provider) {
+                try {
+                    safeSdk = new window.SafeAppsSDK();
+                    safeInfo = await Promise.race([
+                        safeSdk.safe.getInfo(),
+                        new Promise((_, rej) => setTimeout(() => rej(new Error("safe.getInfo timeout")), 2500))
+                    ]);
+                    provider = new ethers.BrowserProvider(new window.SafeAppProvider(safeInfo, safeSdk));
+                    signer = await provider.getSigner();
+                    userAddress = safeInfo.safeAddress;
+                    chainId = String(safeInfo.chainId);
+                    registry = new ethers.Contract(CONTRACT_ADDRESS, REGISTRY_ABI, signer);
+                    tokenContract = new ethers.Contract(TOKEN_ADDRESS, TOKEN_ABI, provider);
+                    safeMode = true;
+                    $('connectBtn').innerText = "🛡 " + shortAddr(userAddress);
+                    $('userAddrDisplay').innerText = shortAddr(userAddress) + " · " + t('safe_mode');
+                    await loadData();
+                    return;
+                } catch (e) {
+                    console.warn("Safe App handshake failed, fallback to MetaMask:", e);
+                    provider = null; signer = null; safeSdk = null; safeInfo = null; safeMode = false;
+                }
+            }
             if (!window.ethereum) { alert("MetaMask not found!"); return; }
             try {
                 await window.ethereum.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: '0xaa36a7' }] });
@@ -708,7 +769,9 @@
                 userRep = await registry.rep(userAddress);
                 const wbal = await tokenContract.balanceOf(userAddress);
                 const ebal = await provider.getBalance(userAddress);
-                isOwnerUser = eqAddr(await registry.owner(), userAddress);
+                const ownerNow = await registry.owner();
+                isOwnerUser = eqAddr(ownerNow, userAddress);
+                await updateSafeOwnerHint(ownerNow);
                 isJurorUser = await registry.isJuror(userAddress);
                 isPaused = await registry.paused();
 
@@ -749,6 +812,24 @@
             $('leaveJurorBtn').classList.toggle('hidden', !isJurorUser);
             $('withdrawBtn').classList.toggle('hidden', pendEth <= 0n);
             $('withdrawTokenBtn').classList.toggle('hidden', pendTok <= 0n);
+        }
+
+        // Standalone-режим: владелец — контракт (Safe), а подключён не он.
+        // Показываем подсказку со ссылкой в Safe UI вместо owner-панели.
+        async function updateSafeOwnerHint(ownerAddr) {
+            const el = $('safeOwnerHint');
+            if (!el) return;
+            try {
+                if (!ownerAddr || ownerAddr === ethers.ZeroAddress || eqAddr(ownerAddr, userAddress)) {
+                    el.classList.add('hidden'); return;
+                }
+                const code = await provider.getCode(ownerAddr);
+                if (!code || code === '0x') { el.classList.add('hidden'); return; }
+                const prefix = chainId === '1' ? 'eth' : 'sep';
+                $('safeOwnerHintText').innerHTML = '🛡 ' + t('safe_owner_hint') + ' (' + shortAddr(ownerAddr) + ') — '
+                    + '<a href="https://app.safe.global/transactions/queue?safe=' + prefix + ':' + ownerAddr + '" target="_blank" rel="noopener">Safe UI ↗</a>';
+                el.classList.remove('hidden');
+            } catch (e) { el.classList.add('hidden'); }
         }
 
         async function loadOwnerPanel() {
