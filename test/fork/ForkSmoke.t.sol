@@ -11,10 +11,8 @@ import {WorkToken} from "../../src/WorkToken.sol";
 // Pranks of the real owner are legal: fork state is local, nothing is
 // broadcast, so owner ops (pause/unpause) run without the real key.
 contract ForkSmokeTest is Test {
-    WorkRegistryV6 constant registry =
-        WorkRegistryV6(0x50121a8d13D3fDc6bb4822Ec8CB7A02477F8dAC3);
-    WorkToken constant token =
-        WorkToken(0xAa6ADC0FCF31084D3aaC60E88B35287649844c01);
+    WorkRegistryV6 constant registry = WorkRegistryV6(0x50121a8d13D3fDc6bb4822Ec8CB7A02477F8dAC3);
+    WorkToken constant token = WorkToken(0xAa6ADC0FCF31084D3aaC60E88B35287649844c01);
     address constant OWNER = 0x5735b6632E89078A44f70e88233D5430E2a55D61;
 
     bytes4 constant ENFORCED_PAUSE = bytes4(keccak256("EnforcedPause()"));
@@ -62,8 +60,9 @@ contract ForkSmokeTest is Test {
         // (2) escape must not revert with EnforcedPause
         vm.prank(address(0xB0B));
         try registry.withdraw() {
-            // success is legal: withdraw is an escape function
-        } catch (bytes memory reason) {
+        // success is legal: withdraw is an escape function
+        }
+        catch (bytes memory reason) {
             assertFalse(_isPauseRevert(reason), "escape hit EnforcedPause");
         }
 

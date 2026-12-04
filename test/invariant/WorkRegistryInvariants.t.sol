@@ -78,9 +78,7 @@ contract WorkRegistryHandler {
         if (workIds.length >= MAX_WORKS) return;
 
         vm.prank(author);
-        try registry.submitWork{value: workDeposit}(projectId, "ipfs://work", uint8(seed % 3)) returns (
-            uint256 wid
-        ) {
+        try registry.submitWork{value: workDeposit}(projectId, "ipfs://work", uint8(seed % 3)) returns (uint256 wid) {
             workIds.push(wid);
         } catch {}
 
@@ -141,7 +139,8 @@ contract WorkRegistryHandler {
         _progressAll();
     }
 
-    function openDispute(uint256 workSeed) external {        if (disputeIds.length >= MAX_DISPUTES) return;
+    function openDispute(uint256 workSeed) external {
+        if (disputeIds.length >= MAX_DISPUTES) return;
 
         (bool ok, uint256 wid) = _workAt(workSeed);
         if (!ok) return;
@@ -170,7 +169,7 @@ contract WorkRegistryHandler {
         (bool ok, uint256 did) = _disputeAt(disputeSeed);
         if (!ok) return;
 
-        (WorkRegistryV6.DisputeStatus st, bool assigned, , , ) = registry.disputeState(did);
+        (WorkRegistryV6.DisputeStatus st, bool assigned,,,) = registry.disputeState(did);
         if (st != WorkRegistryV6.DisputeStatus.OPEN || assigned) return;
 
         uint256 sb = registry.disputeSeedBlock(did);
@@ -190,13 +189,8 @@ contract WorkRegistryHandler {
         (bool ok, uint256 did) = _disputeAt(disputeSeed);
         if (!ok) return;
 
-        (
-            WorkRegistryV6.DisputeStatus st,
-            bool assigned,
-            ,
-            uint256 commitDeadline,
-            uint256 revealDeadline
-        ) = registry.disputeState(did);
+        (WorkRegistryV6.DisputeStatus st, bool assigned,, uint256 commitDeadline, uint256 revealDeadline) =
+            registry.disputeState(did);
         if (st != WorkRegistryV6.DisputeStatus.OPEN || !assigned) return;
         if (block.timestamp > commitDeadline) return;
 
@@ -215,8 +209,7 @@ contract WorkRegistryHandler {
         for (uint256 i = 0; i < jury.length; i++) {
             bool support = _supportAt(pattern, i, supportAuthor);
             vm.prank(jury[i]);
-            try registry.commitVote(did, keccak256(abi.encodePacked(support, salt, did, jury[i]))) {}
-            catch {}
+            try registry.commitVote(did, keccak256(abi.encodePacked(support, salt, did, jury[i]))) {} catch {}
         }
     }
 
@@ -241,7 +234,7 @@ contract WorkRegistryHandler {
         (bool ok, uint256 did) = _disputeAt(disputeSeed);
         if (!ok) return;
 
-        (WorkRegistryV6.DisputeStatus st, bool assigned, , , uint256 revealDeadline) = registry.disputeState(did);
+        (WorkRegistryV6.DisputeStatus st, bool assigned,,, uint256 revealDeadline) = registry.disputeState(did);
         if (st != WorkRegistryV6.DisputeStatus.OPEN || !assigned) return;
 
         if (block.timestamp <= revealDeadline) vm.warp(revealDeadline + 1);
@@ -255,7 +248,7 @@ contract WorkRegistryHandler {
         (bool ok, uint256 did) = _disputeAt(disputeSeed);
         if (!ok) return;
 
-        (WorkRegistryV6.DisputeStatus st, , , , ) = registry.disputeState(did);
+        (WorkRegistryV6.DisputeStatus st,,,,) = registry.disputeState(did);
         if (st != WorkRegistryV6.DisputeStatus.RESOLVED_PENDING_APPEAL) return;
 
         uint256 dl = registry.disputeAppealDeadline(did);
@@ -269,7 +262,7 @@ contract WorkRegistryHandler {
         (bool ok, uint256 did) = _disputeAt(disputeSeed);
         if (!ok) return;
 
-        (WorkRegistryV6.DisputeStatus st, bool assigned, , , ) = registry.disputeState(did);
+        (WorkRegistryV6.DisputeStatus st, bool assigned,,,) = registry.disputeState(did);
         if (st != WorkRegistryV6.DisputeStatus.OPEN || assigned) return;
 
         uint256 unlock = registry.disputeSeedBlock(did) + registry.SEED_WINDOW();
@@ -300,7 +293,7 @@ contract WorkRegistryHandler {
         if (!ok) return;
 
         uint256 before = registry.pendingReward(wid);
-        (address wAuthor, ) = _workState(wid);
+        (address wAuthor,) = _workState(wid);
         uint256 paidBefore = registry.pendingTokenWithdrawals(wAuthor);
 
         try registry.claimReward(wid) {
@@ -358,11 +351,13 @@ contract WorkRegistryHandler {
 
         vm.prank(registry.owner());
         if (paused) {
-            try registry.unpause() {} catch {
+            try registry.unpause() {}
+            catch {
                 pauseViolation = true; // unpause не должен ревертить
             }
         } else {
-            try registry.pause() {} catch {
+            try registry.pause() {}
+            catch {
                 pauseViolation = true; // pause не должен ревертить
             }
         }
@@ -396,7 +391,8 @@ contract WorkRegistryHandler {
 
         // (2) Escape-операция не должна ревертить с EnforcedPause.
         vm.prank(jurors[0]);
-        try registry.withdraw() {} catch (bytes memory reason) {
+        try registry.withdraw() {}
+        catch (bytes memory reason) {
             _flagIfPause(reason);
         }
     }
@@ -412,8 +408,7 @@ contract WorkRegistryHandler {
     /// @dev Вывод ETH-обязательств: проверяем, что totalPendingEth
     ///      уменьшается синхронно с pendingWithdrawals.
     function withdraw(uint256 seed) external {
-        address[7] memory who =
-            [projectOwner, author, jurors[0], jurors[1], jurors[2], jurors[3], registry.owner()];
+        address[7] memory who = [projectOwner, author, jurors[0], jurors[1], jurors[2], jurors[3], registry.owner()];
         address pick = who[seed % 7];
 
         vm.prank(pick);
@@ -426,8 +421,7 @@ contract WorkRegistryHandler {
     ///      уменьшается синхронно с pendingTokenWithdrawals на реальных
     ///      выводах (включая fee протокола).
     function withdrawToken(uint256 seed) external {
-        address[7] memory who =
-            [projectOwner, author, jurors[0], jurors[1], jurors[2], jurors[3], registry.owner()];
+        address[7] memory who = [projectOwner, author, jurors[0], jurors[1], jurors[2], jurors[3], registry.owner()];
         address pick = who[seed % 7];
 
         vm.prank(pick);
@@ -445,8 +439,7 @@ contract WorkRegistryHandler {
     function _progressAll() internal {
         for (uint256 i = 0; i < disputeIds.length; i++) {
             uint256 did = disputeIds[i];
-            (WorkRegistryV6.DisputeStatus st, bool assigned, , , uint256 revealDeadline) =
-                registry.disputeState(did);
+            (WorkRegistryV6.DisputeStatus st, bool assigned,,, uint256 revealDeadline) = registry.disputeState(did);
             if (st != WorkRegistryV6.DisputeStatus.OPEN) continue;
 
             if (assigned) {
@@ -472,12 +465,8 @@ contract WorkRegistryHandler {
         return (true, disputeIds[seed % disputeIds.length]);
     }
 
-    function _workState(uint256 wid)
-        internal
-        view
-        returns (address wAuthor, WorkRegistryV6.WorkStatusV6 st)
-    {
-        (, wAuthor, , , st, , , ) = registry.works(wid);
+    function _workState(uint256 wid) internal view returns (address wAuthor, WorkRegistryV6.WorkStatusV6 st) {
+        (, wAuthor,,, st,,,) = registry.works(wid);
     }
 
     // ------------------------------------------------------------------
@@ -596,7 +585,7 @@ contract WorkRegistryInvariantsTest is Test {
     function invariant_DisputeTerminal() public view {
         uint256 n = registry.disputeCount();
         for (uint256 i = 0; i < n; i++) {
-            (WorkRegistryV6.DisputeStatus st, bool assigned, uint256 sb, , uint256 revealDeadline) =
+            (WorkRegistryV6.DisputeStatus st, bool assigned, uint256 sb,, uint256 revealDeadline) =
                 registry.disputeState(i);
             if (st != WorkRegistryV6.DisputeStatus.OPEN) continue;
 
@@ -618,9 +607,7 @@ contract WorkRegistryInvariantsTest is Test {
 
             assertFalse(registry.rewardPaid(i), "pending reward already marked paid");
             (,,,, WorkRegistryV6.WorkStatusV6 st,,,) = registry.works(i);
-            assertEq(
-                uint256(st), uint256(WorkRegistryV6.WorkStatusV6.APPROVED), "pending reward not in APPROVED"
-            );
+            assertEq(uint256(st), uint256(WorkRegistryV6.WorkStatusV6.APPROVED), "pending reward not in APPROVED");
             assertLe(pending, registry.MAX_REWARD(), "pending reward above MAX_REWARD");
         }
     }
@@ -637,11 +624,7 @@ contract WorkRegistryInvariantsTest is Test {
                 (uint256 wp,,,,,,,) = registry.works(wid);
                 if (wp == pid) sum += registry.pendingReward(wid);
             }
-            assertEq(
-                registry.pendingRewardByProject(pid),
-                sum,
-                "pendingRewardByProject != sum(pendingReward)"
-            );
+            assertEq(registry.pendingRewardByProject(pid), sum, "pendingRewardByProject != sum(pendingReward)");
         }
     }
 
@@ -655,16 +638,8 @@ contract WorkRegistryInvariantsTest is Test {
             (,,,, bool active,) = registry.projects(pid);
             if (active) continue;
 
-            assertEq(
-                registry.pendingRewardByProject(pid),
-                0,
-                "inactive project keeps pending reward"
-            );
-            assertEq(
-                registry.openDisputesByProject(pid),
-                0,
-                "inactive project keeps open dispute"
-            );
+            assertEq(registry.pendingRewardByProject(pid), 0, "inactive project keeps pending reward");
+            assertEq(registry.openDisputesByProject(pid), 0, "inactive project keeps open dispute");
         }
     }
 
@@ -676,13 +651,8 @@ contract WorkRegistryInvariantsTest is Test {
     ///      totalTokenObligations номинирован в WORK и проверяется отдельно
     ///      в invariant_TokenSolvency; ETH-эквивалента без оракула нет.
     function invariant_EthSolvency() public view {
-        uint256 liabilities =
-            registry.totalPendingEth() + registry.totalLockedStakes() + registry.burnedEth();
-        assertGe(
-            address(registry).balance,
-            liabilities,
-            "ETH balance below pending + locked + burned"
-        );
+        uint256 liabilities = registry.totalPendingEth() + registry.totalLockedStakes() + registry.burnedEth();
+        assertGe(address(registry).balance, liabilities, "ETH balance below pending + locked + burned");
     }
 
     /// @dev Токен-solvency: контракт держит WORK не меньше суммы
@@ -707,11 +677,7 @@ contract WorkRegistryInvariantsTest is Test {
             registry.totalTokenObligations(),
             "running-sum drifted from WORK balance"
         );
-        assertEq(
-            registry.deferredObligations(),
-            _sumPendingReward(),
-            "deferredObligations != sum(pendingReward)"
-        );
+        assertEq(registry.deferredObligations(), _sumPendingReward(), "deferredObligations != sum(pendingReward)");
     }
 
     function _sumPendingReward() internal view returns (uint256 sum) {
@@ -799,7 +765,7 @@ contract WorkRegistryEscrowShortfallFuzzTest is Test {
         // Главная проверка: решение не ревертит из-за нехватки эскроу.
         reg.resolveDispute(did);
         // S-3: решение отложено до финализации (окно апелляции).
-        (WorkRegistryV6.DisputeStatus dSt, , , , ) = reg.disputeState(did);
+        (WorkRegistryV6.DisputeStatus dSt,,,,) = reg.disputeState(did);
         if (dSt == WorkRegistryV6.DisputeStatus.RESOLVED_PENDING_APPEAL) {
             vm.warp(reg.disputeAppealDeadline(did) + 1);
             reg.finalizeDispute(did);
@@ -931,11 +897,13 @@ contract PauseProbeHandler {
 
         vm.prank(registry.owner());
         if (wasPaused) {
-            try registry.unpause() {} catch {
+            try registry.unpause() {}
+            catch {
                 pauseViolation = true; // unpause не должен ревертить
             }
         } else {
-            try registry.pause() {} catch {
+            try registry.pause() {}
+            catch {
                 pauseViolation = true; // pause не должен ревертить
             }
         }
@@ -961,7 +929,8 @@ contract PauseProbeHandler {
         // (2) Escape-операция не должна ревертить с EnforcedPause
         //     (NothingToWithdraw и др. — допустимы).
         vm.prank(author);
-        try registry.withdraw() {} catch (bytes memory reason) {
+        try registry.withdraw() {}
+        catch (bytes memory reason) {
             if (reason.length >= 4 && bytes4(reason) == _ENFORCED_PAUSE) {
                 pauseViolation = true;
             }

@@ -61,10 +61,7 @@ contract WorkToken is IWorkToken, ERC20, ERC20Capped, AccessControlDefaultAdminR
         _burn(msg.sender, amount);
     }
 
-    function _update(address from, address to, uint256 value)
-        internal
-        override(ERC20, ERC20Capped)
-    {
+    function _update(address from, address to, uint256 value) internal override(ERC20, ERC20Capped) {
         super._update(from, to, value);
     }
 }

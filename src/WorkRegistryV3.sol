@@ -11,38 +11,50 @@ interface IWorkToken is IERC20 {
 
 contract WorkRegistryV3 is Ownable, ReentrancyGuard {
     // ---------- Константы ----------
-    uint256 public constant VALIDATOR_REP    = 100;
-    uint256 public constant MIN_JURY_REP     = 50;
-    uint256 public constant MIN_QUORUM       = 3;
-    uint256 public constant DISPUTE_DEPOSIT  = 0.002 ether;
-    uint256 public constant DISPUTE_WINDOW   = 24 hours;
-    uint256 public constant VOTING_WINDOW    = 3 days;
-    uint16  public constant MAX_FEE_BPS       = 200;   // 2%
-    uint256 public constant REP_AUTHOR_OK    = 30;
+    uint256 public constant VALIDATOR_REP = 100;
+    uint256 public constant MIN_JURY_REP = 50;
+    uint256 public constant MIN_QUORUM = 3;
+    uint256 public constant DISPUTE_DEPOSIT = 0.002 ether;
+    uint256 public constant DISPUTE_WINDOW = 24 hours;
+    uint256 public constant VOTING_WINDOW = 3 days;
+    uint16 public constant MAX_FEE_BPS = 200; // 2%
+    uint256 public constant REP_AUTHOR_OK = 30;
     uint256 public constant REP_VALIDATOR_OK = 1;
 
     IWorkToken public immutable workToken;
 
     // ---------- Проекты ----------
-    enum ValidationMode { SELF, DELEGATED }
+    enum ValidationMode {
+        SELF,
+        DELEGATED
+    }
+
     struct Project {
         address owner;
         uint256 reward;
         uint256 depositAmount;
-        uint16  feeBps;
-        bool    active;
+        uint16 feeBps;
+        bool active;
         ValidationMode mode;
     }
     uint256 public projectCount;
     mapping(uint256 => Project) public projects;
 
     // ---------- Вклады ----------
-    enum WorkStatusV3 { NONE, PENDING, APPROVED_PENDING, APPROVED, REJECTED, DISPUTED }
+    enum WorkStatusV3 {
+        NONE,
+        PENDING,
+        APPROVED_PENDING,
+        APPROVED,
+        REJECTED,
+        DISPUTED
+    }
+
     struct Work {
         uint256 projectId;
         address author;
-        string  uri;
-        uint8   difficulty;
+        string uri;
+        uint8 difficulty;
         WorkStatusV3 status;
         uint256 deposit;
         address validatorOf;
@@ -57,11 +69,18 @@ contract WorkRegistryV3 is Ownable, ReentrancyGuard {
     mapping(uint256 => mapping(address => bool)) public isValidator;
 
     // ---------- Споры ----------
-    enum DisputeStatus { NONE, OPEN, RESOLVED_AUTHOR, RESOLVED_VALIDATOR, CANCELLED }
+    enum DisputeStatus {
+        NONE,
+        OPEN,
+        RESOLVED_AUTHOR,
+        RESOLVED_VALIDATOR,
+        CANCELLED
+    }
+
     struct Dispute {
         uint256 workId;
         address initiator;
-        string  reasonURI;
+        string reasonURI;
         uint256 createdAt;
         uint256 deadline;
         DisputeStatus status;
@@ -76,18 +95,24 @@ contract WorkRegistryV3 is Ownable, ReentrancyGuard {
     mapping(uint256 => bool) public mintFailed;
 
     // ---------- События ----------
-    event ProjectRegistered(uint256 indexed projectId, address indexed owner, uint256 reward, uint16 feeBps, ValidationMode mode);
+    event ProjectRegistered(
+        uint256 indexed projectId, address indexed owner, uint256 reward, uint16 feeBps, ValidationMode mode
+    );
     event ProjectActiveSet(uint256 indexed projectId, bool active);
     event ValidatorAdded(uint256 indexed projectId, address indexed validator);
     event RepGranted(address indexed user, uint256 amount);
     event WorkSubmitted(uint256 indexed workId, uint256 indexed projectId, address indexed author, uint256 deposit);
-    event WorkApprovedPending(uint256 indexed workId, address indexed validator, uint256 disputeWindowEnd, uint256 escrow);
+    event WorkApprovedPending(
+        uint256 indexed workId, address indexed validator, uint256 disputeWindowEnd, uint256 escrow
+    );
     event WorkRejected(uint256 indexed workId, address indexed validator);
     event WorkFinalized(uint256 indexed workId, address indexed author, uint256 payout, uint256 fee);
     event MintFailed(uint256 indexed workId, bytes reason);
     event DisputeOpened(uint256 indexed disputeId, uint256 indexed workId, address indexed initiator, string reasonURI);
     event VoteCast(uint256 indexed disputeId, address indexed juror, bool supportAuthor);
-    event DisputeResolved(uint256 indexed disputeId, DisputeStatus status, uint256 votesForAuthor, uint256 votesForValidator);
+    event DisputeResolved(
+        uint256 indexed disputeId, DisputeStatus status, uint256 votesForAuthor, uint256 votesForValidator
+    );
     event RepSlashed(address indexed user, uint256 amount);
     event TreasuryPaid(uint256 indexed workId, uint256 amount);
 
@@ -116,21 +141,14 @@ contract WorkRegistryV3 is Ownable, ReentrancyGuard {
     // =====================================================================
     // ПРОЕКТЫ
     // =====================================================================
-    function registerProject(
-        uint256 reward,
-        uint256 depositAmount,
-        uint16 feeBps,
-        ValidationMode mode
-    ) external returns (uint256 projectId) {
+    function registerProject(uint256 reward, uint256 depositAmount, uint16 feeBps, ValidationMode mode)
+        external
+        returns (uint256 projectId)
+    {
         if (feeBps > MAX_FEE_BPS) revert FeeTooHigh();
         projectId = projectCount++;
         projects[projectId] = Project({
-            owner: msg.sender,
-            reward: reward,
-            depositAmount: depositAmount,
-            feeBps: feeBps,
-            active: true,
-            mode: mode
+            owner: msg.sender, reward: reward, depositAmount: depositAmount, feeBps: feeBps, active: true, mode: mode
         });
         emit ProjectRegistered(projectId, msg.sender, reward, feeBps, mode);
     }
@@ -156,7 +174,11 @@ contract WorkRegistryV3 is Ownable, ReentrancyGuard {
     // =====================================================================
     // ВКЛАДЫ
     // =====================================================================
-    function submitWork(uint256 projectId, string calldata uri, uint8 difficulty) external payable returns (uint256 workId) {
+    function submitWork(uint256 projectId, string calldata uri, uint8 difficulty)
+        external
+        payable
+        returns (uint256 workId)
+    {
         Project memory p = projects[projectId];
         if (!p.active) revert ProjectInactive();
         if (msg.value != p.depositAmount) revert WrongDeposit();
@@ -223,17 +245,22 @@ contract WorkRegistryV3 is Ownable, ReentrancyGuard {
     // =====================================================================
     // СПОРЫ (жёсткая матрица)
     // =====================================================================
-    function openDispute(uint256 workId, string calldata reasonURI) external payable nonReentrant returns (uint256 disputeId) {
+    function openDispute(uint256 workId, string calldata reasonURI)
+        external
+        payable
+        nonReentrant
+        returns (uint256 disputeId)
+    {
         if (msg.value != DISPUTE_DEPOSIT) revert WrongDeposit();
 
         Work storage w = works[workId];
         Project memory p = projects[w.projectId];
 
         if (w.status == WorkStatusV3.REJECTED) {
-            if (msg.sender != w.author) revert NotAuthorOrOwner();      // только автор
+            if (msg.sender != w.author) revert NotAuthorOrOwner(); // только автор
         } else if (w.status == WorkStatusV3.APPROVED_PENDING) {
             if (block.timestamp > workDisputeWindowEnd[workId]) revert DisputeWindowClosed();
-            if (msg.sender != p.owner) revert NotAuthorOrOwner();       // только заказчик
+            if (msg.sender != p.owner) revert NotAuthorOrOwner(); // только заказчик
         } else {
             revert InvalidStatus();
         }
@@ -272,6 +299,7 @@ contract WorkRegistryV3 is Ownable, ReentrancyGuard {
         else d.votesForValidator++;
         emit VoteCast(disputeId, msg.sender, supportAuthor);
     }
+
     function resolveDispute(uint256 disputeId) external nonReentrant {
         Dispute storage d = disputes[disputeId];
         if (d.status != DisputeStatus.OPEN) revert DisputeNotOpen();
@@ -301,7 +329,6 @@ contract WorkRegistryV3 is Ownable, ReentrancyGuard {
             if (w.escrow > 0) _releaseEscrow(d.workId);
             _sendEth(w.author, winnerHalf);
             _sendEth(owner(), protocolHalf);
-            
         } else {
             d.status = DisputeStatus.RESOLVED_VALIDATOR;
             w.status = WorkStatusV3.REJECTED;
@@ -336,8 +363,9 @@ contract WorkRegistryV3 is Ownable, ReentrancyGuard {
     // =====================================================================
     function _mintToEscrow(uint256 workId, uint256 amount) internal {
         try workToken.mint(address(this), amount) {
-            // ok
-        } catch (bytes memory reason) {
+        // ok
+        }
+        catch (bytes memory reason) {
             mintFailed[workId] = true;
             emit MintFailed(workId, reason);
         }

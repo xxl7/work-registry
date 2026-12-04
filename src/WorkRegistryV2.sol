@@ -12,7 +12,11 @@ contract WorkRegistryV2 is Ownable, ReentrancyGuard, Pausable {
     uint256 public constant VALIDATOR_BONUS_REP = 1;
     uint16 public constant MAX_FEE_BPS = 200; // 2%
 
-    enum ValidationMode { SELF, DELEGATED, HYBRID }
+    enum ValidationMode {
+        SELF,
+        DELEGATED,
+        HYBRID
+    }
 
     struct Project {
         address owner;
@@ -52,11 +56,17 @@ contract WorkRegistryV2 is Ownable, ReentrancyGuard, Pausable {
     event TreasuryUpdated(address indexed treasury);
     event DepositAmountUpdated(uint256 amount);
     event RewardPerWorkUpdated(uint256 amount);
-    event ProjectRegistered(uint256 indexed projectId, address indexed owner, string name, ValidationMode mode, uint16 feeBps);
+    event ProjectRegistered(
+        uint256 indexed projectId, address indexed owner, string name, ValidationMode mode, uint16 feeBps
+    );
     event ValidatorAdded(uint256 indexed projectId, address indexed validator);
     event ValidatorRemoved(uint256 indexed projectId, address indexed validator);
-    event WorkSubmitted(uint256 indexed workId, uint256 indexed projectId, address indexed author, bytes32 hash, string uri);
-    event WorkValidated(uint256 indexed workId, address indexed validator, bool approved, uint8 complexity, uint8 quality);
+    event WorkSubmitted(
+        uint256 indexed workId, uint256 indexed projectId, address indexed author, bytes32 hash, string uri
+    );
+    event WorkValidated(
+        uint256 indexed workId, address indexed validator, bool approved, uint8 complexity, uint8 quality
+    );
     event RepUpdated(address indexed account, uint256 newRep, int256 delta);
     event ValidatorSlashed(address indexed validator, uint256 repSlash, uint256 ethSlash);
     event FeeMinted(address indexed treasury, uint256 amount);
@@ -115,8 +125,13 @@ contract WorkRegistryV2 is Ownable, ReentrancyGuard, Pausable {
         emit RewardPerWorkUpdated(_amount);
     }
 
-    function pause() external onlyOwner { _pause(); }
-    function unpause() external onlyOwner { _unpause(); }
+    function pause() external onlyOwner {
+        _pause();
+    }
+
+    function unpause() external onlyOwner {
+        _unpause();
+    }
 
     /// @notice Тестовое начисление REP (Sepolia). Для mainnet — удалить.
     function grantRep(address _account, uint256 _amount) external onlyOwner {
@@ -125,11 +140,7 @@ contract WorkRegistryV2 is Ownable, ReentrancyGuard, Pausable {
     }
 
     /// @notice Слэшинг валидатора: REP + ETH в treasury.
-    function slashValidator(address _validator, uint256 _repSlash, uint256 _ethSlash)
-        external
-        nonReentrant
-        onlyOwner
-    {
+    function slashValidator(address _validator, uint256 _repSlash, uint256 _ethSlash) external nonReentrant onlyOwner {
         uint256 currentRep = rep[_validator];
         uint256 actualSlash = _repSlash > currentRep ? currentRep : _repSlash;
         rep[_validator] = currentRep - actualSlash;
@@ -141,18 +152,16 @@ contract WorkRegistryV2 is Ownable, ReentrancyGuard, Pausable {
         if (_ethSlash > 0) {
             // treasury is owner-controlled, not arbitrary
             // forge-lint: disable-next-line(arbitrary-send-eth)
-            (bool ok, ) = payable(treasury).call{value: _ethSlash}("");
+            (bool ok,) = payable(treasury).call{value: _ethSlash}("");
             if (!ok) revert TransferFailed();
         }
     }
 
     // ---------- Проекты ----------
-    function registerProject(
-        string calldata _name,
-        string calldata _metadataURI,
-        ValidationMode _mode,
-        uint16 _feeBps
-    ) external returns (uint256 projectId) {
+    function registerProject(string calldata _name, string calldata _metadataURI, ValidationMode _mode, uint16 _feeBps)
+        external
+        returns (uint256 projectId)
+    {
         if (_feeBps > MAX_FEE_BPS) revert FeeTooHigh();
         projectId = projectCount++;
         projects[projectId] = Project({
@@ -274,7 +283,7 @@ contract WorkRegistryV2 is Ownable, ReentrancyGuard, Pausable {
             if (dep > 0) {
                 // w.author is set at submitWork by msg.sender, not arbitrary
                 // forge-lint: disable-next-line(arbitrary-send-eth)
-                (bool ok, ) = payable(w.author).call{value: dep}("");
+                (bool ok,) = payable(w.author).call{value: dep}("");
                 if (!ok) revert TransferFailed();
             }
         } else {
@@ -285,7 +294,7 @@ contract WorkRegistryV2 is Ownable, ReentrancyGuard, Pausable {
                 emit FeeMinted(treasury, dep);
                 // treasury is owner-controlled, not arbitrary
                 // forge-lint: disable-next-line(arbitrary-send-eth)
-                (bool ok, ) = payable(treasury).call{value: dep}("");
+                (bool ok,) = payable(treasury).call{value: dep}("");
                 if (!ok) revert TransferFailed();
             }
         }

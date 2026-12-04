@@ -27,7 +27,7 @@ contract WorkRegistryV4Test is Test {
         vm.startPrank(owner);
         token = new WorkToken(owner, owner);
         registry = new WorkRegistryV4(address(token), owner);
-        
+
         // Выдаем роль минтера контракту
         token.grantRole(keccak256("MINTER_ROLE"), address(registry));
 
@@ -44,7 +44,7 @@ contract WorkRegistryV4Test is Test {
 
         // Арбитры вносят стейк и попадают в пул
         address[6] memory jurors = [juror1, juror2, juror3, juror4, juror5, juror6];
-        for (uint i = 0; i < 6; i++) {
+        for (uint256 i = 0; i < 6; i++) {
             vm.deal(jurors[i], 1 ether);
             vm.prank(jurors[i]);
             registry.becomeJuror{value: 0.01 ether}();
@@ -64,7 +64,7 @@ contract WorkRegistryV4Test is Test {
         vm.deal(owner, 1 ether); // <--- ДАЕМ БАЛАНС ЗАКАЗЧИКУ
         vm.prank(owner);
         registry.registerProject(REWARD, DEPOSIT, 100, WorkRegistryV4.ValidationMode.DELEGATED);
-        
+
         // Добавляем валидатора в проект
         vm.prank(owner);
         registry.addValidator(0, validator);
@@ -119,7 +119,9 @@ contract WorkRegistryV4Test is Test {
         registry.resolveDispute(disputeId);
 
         // Проверяем, что Заказчик выиграл, и ОБА (Автор и Валидатор) потеряли REP
-        assertEq(registry.rep(validator), validatorRepBefore - (validatorRepBefore / 2), "Validator REP should be slashed");
+        assertEq(
+            registry.rep(validator), validatorRepBefore - (validatorRepBefore / 2), "Validator REP should be slashed"
+        );
         assertEq(registry.rep(author), authorRepBefore - (authorRepBefore / 2), "Author REP should be slashed");
     }
 
@@ -128,7 +130,7 @@ contract WorkRegistryV4Test is Test {
         vm.deal(owner, 1 ether); // <--- ДАЕМ БАЛАНС ЗАКАЗЧИКУ
         vm.prank(owner);
         registry.registerProject(REWARD, DEPOSIT, 100, WorkRegistryV4.ValidationMode.DELEGATED);
-        
+
         // Добавляем валидатора в проект
         vm.prank(owner);
         registry.addValidator(0, validator);
@@ -142,7 +144,7 @@ contract WorkRegistryV4Test is Test {
 
         // juror3 НЕ голосует вообще
         uint256 treasuryBalanceBefore = address(owner).balance;
-        
+
         // Прокручиваем время до резолва
         vm.warp(block.timestamp + 3 days + 1);
 
@@ -153,6 +155,7 @@ contract WorkRegistryV4Test is Test {
         assertFalse(registry.isJuror(juror3), "Absent juror should be removed from pool");
         assertEq(registry.jurorStake(juror3), 0, "Absent juror stake should be zeroed");
     }
+
     function test_tie_breaks_by_initiator() public {
         // Создаем спор (инициатор - Заказчик)
         vm.deal(owner, 1 ether);
@@ -160,14 +163,14 @@ contract WorkRegistryV4Test is Test {
         registry.registerProject(REWARD, DEPOSIT, 100, WorkRegistryV4.ValidationMode.DELEGATED);
         vm.prank(owner);
         registry.addValidator(0, validator);
-        
+
         vm.deal(author, 1 ether);
         vm.prank(author);
         registry.submitWork{value: DEPOSIT}(0, "ipfs://work", 3);
-        
+
         vm.prank(validator);
         registry.validateWork(0, 3, 100, true);
-        
+
         vm.prank(owner);
         registry.openDispute{value: DISPUTE_DEPOSIT}(0, "ipfs://dispute");
 
@@ -175,7 +178,7 @@ contract WorkRegistryV4Test is Test {
         address[3] memory jury = registry.getJury(0);
         bytes32 salt1 = keccak256("salt1");
         bytes32 salt2 = keccak256("salt2");
-        
+
         // Голосуют двое из трех: Первый За Автора, Второй За Валидатора (Ничья 1:1)
         vm.prank(jury[0]);
         registry.commitVote(0, keccak256(abi.encodePacked(true, salt1, uint256(0), jury[0]))); // true = За Автора
@@ -183,7 +186,7 @@ contract WorkRegistryV4Test is Test {
         registry.commitVote(0, keccak256(abi.encodePacked(false, salt2, uint256(0), jury[1]))); // false = За Валидатора
 
         vm.warp(block.timestamp + 2 days + 1);
-        
+
         vm.prank(jury[0]);
         registry.revealVote(0, true, salt1);
         vm.prank(jury[1]);
@@ -194,13 +197,14 @@ contract WorkRegistryV4Test is Test {
         // Так как инициатор спора = Заказчик (owner), при ничьей должен победить Заказчик.
         // То есть статус спора должен стать RESOLVED_VALIDATOR (3), а Автор слэшится.
         uint256 authorRepBefore = registry.rep(author);
-        
+
         registry.resolveDispute(0);
-        
+
         // Проверяем, что Автор слэшнут (Валидатор выиграл, так как инициатор - Заказчик)
         assertEq(registry.rep(author), authorRepBefore - (authorRepBefore / 2), "Author should be slashed on tie");
     }
-function test_getters_work() public {
+
+    function test_getters_work() public {
         // Создаем проект и спор (быстро)
         vm.deal(owner, 1 ether);
         vm.prank(owner);
@@ -223,14 +227,14 @@ function test_getters_work() public {
 
         // Проверяем, что коммитов изначально нет
         assertEq(registry.getCommit(0, jury[0]), bytes32(0), "Initial commit should be 0");
-}
+    }
 
-function test_jury_excludes_stakeholders() public {
+    function test_jury_excludes_stakeholders() public {
         // Создаем проект
         vm.deal(owner, 1 ether);
         vm.prank(owner);
         registry.registerProject(REWARD, DEPOSIT, 100, WorkRegistryV4.ValidationMode.DELEGATED);
-        
+
         // Валидатор 2 (validator) добавлен
         vm.prank(owner);
         registry.addValidator(0, validator);
@@ -252,10 +256,10 @@ function test_jury_excludes_stakeholders() public {
         address[3] memory jury = registry.getJury(0);
 
         // Проверяем, что в жюри НЕТ автора, заказчика или валидатора
-        for (uint i = 0; i < 3; i++) {
+        for (uint256 i = 0; i < 3; i++) {
             assertTrue(jury[i] != author, "Author should not be in jury");
             assertTrue(jury[i] != owner, "Owner should not be in jury");
             assertTrue(jury[i] != validator, "Validator should not be in jury");
         }
-}
+    }
 }

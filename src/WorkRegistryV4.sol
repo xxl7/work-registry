@@ -11,43 +11,55 @@ interface IWorkToken is IERC20 {
 
 contract WorkRegistryV4 is Ownable, ReentrancyGuard {
     // ---------- Константы ----------
-    uint256 public constant VALIDATOR_REP    = 100;
-    uint256 public constant MIN_JURY_REP     = 50;
-    uint256 public constant MIN_QUORUM       = 3;
-    uint256 public constant DISPUTE_DEPOSIT  = 0.002 ether;
-    uint256 public constant DISPUTE_WINDOW   = 24 hours;
-    uint16  public constant MAX_FEE_BPS      = 200;   // 2%
-    uint256 public constant REP_AUTHOR_OK    = 30;
+    uint256 public constant VALIDATOR_REP = 100;
+    uint256 public constant MIN_JURY_REP = 50;
+    uint256 public constant MIN_QUORUM = 3;
+    uint256 public constant DISPUTE_DEPOSIT = 0.002 ether;
+    uint256 public constant DISPUTE_WINDOW = 24 hours;
+    uint16 public constant MAX_FEE_BPS = 200; // 2%
+    uint256 public constant REP_AUTHOR_OK = 30;
     uint256 public constant REP_VALIDATOR_OK = 1;
-    
+
     // Константы V4
-    uint256 public constant JUROR_STAKE      = 0.01 ether; // Залог арбитра
-    uint256 public constant COMMIT_WINDOW    = 2 days;     // Фаза Commit
-    uint256 public constant REVEAL_WINDOW    = 1 days;     // Фаза Reveal
-    uint256 public constant JUROR_REWARD_BPS = 3000;       // 30% от залога спора жюри
+    uint256 public constant JUROR_STAKE = 0.01 ether; // Залог арбитра
+    uint256 public constant COMMIT_WINDOW = 2 days; // Фаза Commit
+    uint256 public constant REVEAL_WINDOW = 1 days; // Фаза Reveal
+    uint256 public constant JUROR_REWARD_BPS = 3000; // 30% от залога спора жюри
 
     IWorkToken public immutable workToken;
 
     // ---------- Проекты ----------
-    enum ValidationMode { SELF, DELEGATED }
+    enum ValidationMode {
+        SELF,
+        DELEGATED
+    }
+
     struct Project {
         address owner;
         uint256 reward;
         uint256 depositAmount;
-        uint16  feeBps;
-        bool    active;
+        uint16 feeBps;
+        bool active;
         ValidationMode mode;
     }
     uint256 public projectCount;
     mapping(uint256 => Project) public projects;
 
     // ---------- Вклады ----------
-    enum WorkStatusV3 { NONE, PENDING, APPROVED_PENDING, APPROVED, REJECTED, DISPUTED }
+    enum WorkStatusV3 {
+        NONE,
+        PENDING,
+        APPROVED_PENDING,
+        APPROVED,
+        REJECTED,
+        DISPUTED
+    }
+
     struct Work {
         uint256 projectId;
         address author;
-        string  uri;
-        uint8   difficulty;
+        string uri;
+        uint8 difficulty;
         WorkStatusV3 status;
         uint256 deposit;
         address validatorOf;
@@ -67,11 +79,18 @@ contract WorkRegistryV4 is Ownable, ReentrancyGuard {
     mapping(address => uint256) public jurorStake;
 
     // ---------- Споры ----------
-    enum DisputeStatus { NONE, OPEN, RESOLVED_AUTHOR, RESOLVED_VALIDATOR, CANCELLED }
+    enum DisputeStatus {
+        NONE,
+        OPEN,
+        RESOLVED_AUTHOR,
+        RESOLVED_VALIDATOR,
+        CANCELLED
+    }
+
     struct Dispute {
         uint256 workId;
         address initiator;
-        string  reasonURI;
+        string reasonURI;
         uint256 createdAt;
         uint256 commitDeadline;
         uint256 revealDeadline;
@@ -98,20 +117,26 @@ contract WorkRegistryV4 is Ownable, ReentrancyGuard {
     mapping(uint256 => bool) public mintFailed;
 
     // ---------- События ----------
-    event ProjectRegistered(uint256 indexed projectId, address indexed owner, uint256 reward, uint16 feeBps, ValidationMode mode);
+    event ProjectRegistered(
+        uint256 indexed projectId, address indexed owner, uint256 reward, uint16 feeBps, ValidationMode mode
+    );
     event ProjectActiveSet(uint256 indexed projectId, bool active);
     event ValidatorAdded(uint256 indexed projectId, address indexed validator);
     event RepGranted(address indexed user, uint256 amount);
     event WorkSubmitted(uint256 indexed workId, uint256 indexed projectId, address indexed author, uint256 deposit);
-    event WorkApprovedPending(uint256 indexed workId, address indexed validator, uint256 disputeWindowEnd, uint256 escrow);
+    event WorkApprovedPending(
+        uint256 indexed workId, address indexed validator, uint256 disputeWindowEnd, uint256 escrow
+    );
     event WorkRejected(uint256 indexed workId, address indexed validator);
     event WorkFinalized(uint256 indexed workId, address indexed author, uint256 payout, uint256 fee);
     event MintFailed(uint256 indexed workId, bytes reason);
     event DisputeOpened(uint256 indexed disputeId, uint256 indexed workId, address indexed initiator, string reasonURI);
-    event DisputeResolved(uint256 indexed disputeId, DisputeStatus status, uint256 votesForAuthor, uint256 votesForValidator);
+    event DisputeResolved(
+        uint256 indexed disputeId, DisputeStatus status, uint256 votesForAuthor, uint256 votesForValidator
+    );
     event RepSlashed(address indexed user, uint256 amount);
     event TreasuryPaid(uint256 indexed workId, uint256 amount);
-    
+
     // Новые события V4
     event JurorJoined(address indexed juror, uint256 stake);
     event JurorLeft(address indexed juror);
@@ -148,10 +173,15 @@ contract WorkRegistryV4 is Ownable, ReentrancyGuard {
     // =====================================================================
     // ПРОЕКТЫ
     // =====================================================================
-    function registerProject(uint256 reward, uint256 depositAmount, uint16 feeBps, ValidationMode mode) external returns (uint256 projectId) {
+    function registerProject(uint256 reward, uint256 depositAmount, uint16 feeBps, ValidationMode mode)
+        external
+        returns (uint256 projectId)
+    {
         if (feeBps > MAX_FEE_BPS) revert FeeTooHigh();
         projectId = projectCount++;
-        projects[projectId] = Project({ owner: msg.sender, reward: reward, depositAmount: depositAmount, feeBps: feeBps, active: true, mode: mode });
+        projects[projectId] = Project({
+            owner: msg.sender, reward: reward, depositAmount: depositAmount, feeBps: feeBps, active: true, mode: mode
+        });
         emit ProjectRegistered(projectId, msg.sender, reward, feeBps, mode);
     }
 
@@ -176,13 +206,26 @@ contract WorkRegistryV4 is Ownable, ReentrancyGuard {
     // =====================================================================
     // ВКЛАДЫ
     // =====================================================================
-    function submitWork(uint256 projectId, string calldata uri, uint8 difficulty) external payable returns (uint256 workId) {
+    function submitWork(uint256 projectId, string calldata uri, uint8 difficulty)
+        external
+        payable
+        returns (uint256 workId)
+    {
         Project memory p = projects[projectId];
         if (!p.active) revert ProjectInactive();
         if (msg.value != p.depositAmount) revert WrongDeposit();
 
         workId = workCount++;
-        works[workId] = Work({ projectId: projectId, author: msg.sender, uri: uri, difficulty: difficulty, status: WorkStatusV3.PENDING, deposit: msg.value, validatorOf: address(0), escrow: 0 });
+        works[workId] = Work({
+            projectId: projectId,
+            author: msg.sender,
+            uri: uri,
+            difficulty: difficulty,
+            status: WorkStatusV3.PENDING,
+            deposit: msg.value,
+            validatorOf: address(0),
+            escrow: 0
+        });
         emit WorkSubmitted(workId, projectId, msg.sender, msg.value);
     }
 
@@ -229,7 +272,7 @@ contract WorkRegistryV4 is Ownable, ReentrancyGuard {
         if (isJuror[msg.sender]) revert AlreadyVoted(); // Используем для "уже в пуле"
         if (rep[msg.sender] < MIN_JURY_REP) revert RepTooLow();
         if (msg.value != JUROR_STAKE) revert WrongDeposit();
-        
+
         isJuror[msg.sender] = true;
         jurorStake[msg.sender] = msg.value;
         activeJurors.push(msg.sender);
@@ -238,18 +281,18 @@ contract WorkRegistryV4 is Ownable, ReentrancyGuard {
 
     function leaveJuror() external nonReentrant {
         if (!isJuror[msg.sender]) revert NotAValidator(); // Используем для "не в пуле"
-        
+
         isJuror[msg.sender] = false;
         uint256 stake = jurorStake[msg.sender];
         jurorStake[msg.sender] = 0;
         _removeJuror(msg.sender);
-        
+
         _sendEth(msg.sender, stake);
         emit JurorLeft(msg.sender);
     }
 
     function _removeJuror(address juror) internal {
-        for (uint i = 0; i < activeJurors.length; i++) {
+        for (uint256 i = 0; i < activeJurors.length; i++) {
             if (activeJurors[i] == juror) {
                 activeJurors[i] = activeJurors[activeJurors.length - 1];
                 activeJurors.pop();
@@ -261,7 +304,12 @@ contract WorkRegistryV4 is Ownable, ReentrancyGuard {
     // =====================================================================
     // СПОРЫ V4 (Commit-Reveal + Случайное жюри)
     // =====================================================================
-    function openDispute(uint256 workId, string calldata reasonURI) external payable nonReentrant returns (uint256 disputeId) {
+    function openDispute(uint256 workId, string calldata reasonURI)
+        external
+        payable
+        nonReentrant
+        returns (uint256 disputeId)
+    {
         if (msg.value != DISPUTE_DEPOSIT) revert WrongDeposit();
         Work storage w = works[workId];
         Project memory p = projects[w.projectId];
@@ -314,7 +362,7 @@ contract WorkRegistryV4 is Ownable, ReentrancyGuard {
         Dispute storage d = disputes[disputeId];
         if (d.status != DisputeStatus.OPEN) revert DisputeNotOpen();
         if (block.timestamp > d.commitDeadline) revert VotingClosed();
-        
+
         bool isSelected = (msg.sender == d.jury[0] || msg.sender == d.jury[1] || msg.sender == d.jury[2]);
         if (!isSelected) revert NotSelectedAsJuror();
 
@@ -355,7 +403,7 @@ contract WorkRegistryV4 is Ownable, ReentrancyGuard {
         uint256 protocolPool = DISPUTE_DEPOSIT - (DISPUTE_DEPOSIT / 2) - jurorPool;
         uint256 winnerHalf = DISPUTE_DEPOSIT / 2;
 
-        for (uint i = 0; i < 3; i++) {
+        for (uint256 i = 0; i < 3; i++) {
             address juror = d.jury[i];
             if (!d.revealed[juror]) {
                 uint256 stake = jurorStake[juror];
@@ -428,8 +476,9 @@ contract WorkRegistryV4 is Ownable, ReentrancyGuard {
     // =====================================================================
     function _mintToEscrow(uint256 workId, uint256 amount) internal {
         try workToken.mint(address(this), amount) {
-            // ok
-        } catch (bytes memory reason) {
+        // ok
+        }
+        catch (bytes memory reason) {
             mintFailed[workId] = true;
             emit MintFailed(workId, reason);
         }

@@ -31,13 +31,13 @@ contract WorkRegistryV3Test is Test {
     WorkRegistryV3 reg;
     MockToken tok;
 
-    address owner     = address(0xA11CE);
-    address client    = address(0xC11E);
-    address author    = address(0xA0);
+    address owner = address(0xA11CE);
+    address client = address(0xC11E);
+    address author = address(0xA0);
     address validator = address(0xB0);
-    address juror1    = address(0xD1);
-    address juror2    = address(0xD2);
-    address juror3    = address(0xD3);
+    address juror1 = address(0xD1);
+    address juror2 = address(0xD2);
+    address juror3 = address(0xD3);
 
     function setUp() public {
         tok = new MockToken();
@@ -61,12 +61,7 @@ contract WorkRegistryV3Test is Test {
     // ---------- helpers ----------
     function _mkProject() internal returns (uint256 pid) {
         vm.prank(client);
-        pid = reg.registerProject(
-            100 ether,
-            0.001 ether,
-            100,
-            WorkRegistryV3.ValidationMode.DELEGATED
-        );
+        pid = reg.registerProject(100 ether, 0.001 ether, 100, WorkRegistryV3.ValidationMode.DELEGATED);
         vm.prank(client);
         reg.addValidator(pid, validator);
     }
@@ -102,7 +97,7 @@ contract WorkRegistryV3Test is Test {
         vm.prank(validator);
         reg.validateWork(wid, 3, 100, true);
 
-        (, , , , , , , uint256 escrow) = reg.works(wid);
+        (,,,,,,, uint256 escrow) = reg.works(wid);
         assertEq(escrow, 100 ether, "escrow minted");
         assertEq(tok.balanceOf(address(reg)), 100 ether, "tokens in registry");
 
@@ -112,8 +107,8 @@ contract WorkRegistryV3Test is Test {
         assertEq(tok.balanceOf(author), 99 ether, "author 99");
         assertEq(tok.balanceOf(owner), 1 ether, "owner fee 1");
 
-        (, , , , WorkRegistryV3.WorkStatusV3 st, , , ) = reg.works(wid);
-        assertEq(uint(st), uint(WorkRegistryV3.WorkStatusV3.APPROVED));
+        (,,,, WorkRegistryV3.WorkStatusV3 st,,,) = reg.works(wid);
+        assertEq(uint256(st), uint256(WorkRegistryV3.WorkStatusV3.APPROVED));
     }
 
     function test_finalize_before_window_reverts() public {
@@ -135,8 +130,8 @@ contract WorkRegistryV3Test is Test {
         reg.validateWork(wid, 3, 0, false);
 
         assertEq(author.balance, before + 0.001 ether, "deposit returned");
-        (, , , , WorkRegistryV3.WorkStatusV3 st, , , ) = reg.works(wid);
-        assertEq(uint(st), uint(WorkRegistryV3.WorkStatusV3.REJECTED));
+        (,,,, WorkRegistryV3.WorkStatusV3 st,,,) = reg.works(wid);
+        assertEq(uint256(st), uint256(WorkRegistryV3.WorkStatusV3.REJECTED));
     }
 
     // ---------- матрица споров ----------
@@ -243,9 +238,12 @@ contract WorkRegistryV3Test is Test {
     function test_author_wins_slashes_validator() public {
         (, uint256 did) = _openRejectDispute();
 
-        vm.prank(juror1); reg.voteOnDispute(did, true);
-        vm.prank(juror2); reg.voteOnDispute(did, true);
-        vm.prank(juror3); reg.voteOnDispute(did, false);
+        vm.prank(juror1);
+        reg.voteOnDispute(did, true);
+        vm.prank(juror2);
+        reg.voteOnDispute(did, true);
+        vm.prank(juror3);
+        reg.voteOnDispute(did, false);
         vm.warp(block.timestamp + 3 days + 1);
 
         uint256 vRepBefore = reg.rep(validator);
@@ -256,9 +254,12 @@ contract WorkRegistryV3Test is Test {
     function test_validator_wins_escrow_to_treasury() public {
         (, uint256 did) = _openApproveDispute();
 
-        vm.prank(juror1); reg.voteOnDispute(did, false);
-        vm.prank(juror2); reg.voteOnDispute(did, false);
-        vm.prank(juror3); reg.voteOnDispute(did, false);
+        vm.prank(juror1);
+        reg.voteOnDispute(did, false);
+        vm.prank(juror2);
+        reg.voteOnDispute(did, false);
+        vm.prank(juror3);
+        reg.voteOnDispute(did, false);
         vm.warp(block.timestamp + 3 days + 1);
 
         reg.resolveDispute(did);
@@ -275,17 +276,20 @@ contract WorkRegistryV3Test is Test {
         uint256 before = author.balance;
         reg.resolveDispute(did);
 
-        (, , , , , WorkRegistryV3.DisputeStatus ds, , ) = reg.disputes(did);
-        assertEq(uint(ds), uint(WorkRegistryV3.DisputeStatus.CANCELLED), "cancelled");
+        (,,,,, WorkRegistryV3.DisputeStatus ds,,) = reg.disputes(did);
+        assertEq(uint256(ds), uint256(WorkRegistryV3.DisputeStatus.CANCELLED), "cancelled");
         assertEq(author.balance, before + 0.002 ether, "deposit returned to initiator");
     }
 
     function test_slash_floor_zero() public {
         (, uint256 did) = _openRejectDispute();
 
-        vm.prank(juror1); reg.voteOnDispute(did, false);
-        vm.prank(juror2); reg.voteOnDispute(did, false);
-        vm.prank(juror3); reg.voteOnDispute(did, false);
+        vm.prank(juror1);
+        reg.voteOnDispute(did, false);
+        vm.prank(juror2);
+        reg.voteOnDispute(did, false);
+        vm.prank(juror3);
+        reg.voteOnDispute(did, false);
         vm.warp(block.timestamp + 3 days + 1);
         reg.resolveDispute(did);
 
@@ -296,17 +300,20 @@ contract WorkRegistryV3Test is Test {
     function test_deposit_split_50_50() public {
         (, uint256 did) = _openRejectDispute();
 
-        vm.prank(juror1); reg.voteOnDispute(did, true);
-        vm.prank(juror2); reg.voteOnDispute(did, true);
-        vm.prank(juror3); reg.voteOnDispute(did, true);
+        vm.prank(juror1);
+        reg.voteOnDispute(did, true);
+        vm.prank(juror2);
+        reg.voteOnDispute(did, true);
+        vm.prank(juror3);
+        reg.voteOnDispute(did, true);
         vm.warp(block.timestamp + 3 days + 1);
 
         uint256 authorBefore = author.balance;
-        uint256 ownerBefore  = owner.balance;
+        uint256 ownerBefore = owner.balance;
         reg.resolveDispute(did);
 
         assertEq(author.balance - authorBefore, 0.001 ether, "winner half");
-        assertEq(owner.balance - ownerBefore,   0.001 ether, "protocol half");
+        assertEq(owner.balance - ownerBefore, 0.001 ether, "protocol half");
     }
 
     // ---------- retryMint ----------

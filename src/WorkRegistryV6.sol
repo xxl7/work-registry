@@ -17,33 +17,33 @@ import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard, Pausable {
     using SafeERC20 for IERC20;
 
-    uint256 public constant VALIDATOR_REP    = 100;
+    uint256 public constant VALIDATOR_REP = 100;
     /// @dev S-2: кворум одобрения работы независимыми валидаторами.
     uint256 public constant VALIDATOR_QUORUM = 2;
-    uint256 public constant MIN_JURY_REP     = 50;
+    uint256 public constant MIN_JURY_REP = 50;
     /// @dev Базовый размер жюри (инстанция 0). Инстанция r => 3 + 2r.
-    uint256 public constant JURY_SIZE        = 3;
-    uint256 public constant MAX_JURY_SIZE    = 7;
-    uint256 public constant MAX_JURORS       = 200;
+    uint256 public constant JURY_SIZE = 3;
+    uint256 public constant MAX_JURY_SIZE = 7;
+    uint256 public constant MAX_JURORS = 200;
 
-    uint256 public constant DISPUTE_WINDOW   = 24 hours;
+    uint256 public constant DISPUTE_WINDOW = 24 hours;
     /// @dev F-15/A-4: минимальная награда проекта (анти-спам мелких проектов).
-    uint256 public constant MIN_REWARD       = 1 ether;
+    uint256 public constant MIN_REWARD = 1 ether;
     /// @dev A-4: минимальный ETH-депозит за работу. Ноль позволял бесплатно
     ///      фармить approval-rep (+30 за работу) через `depositAmount = 0`.
-    uint256 public constant MIN_DEPOSIT      = 0.0001 ether;
-    uint256 public constant MAX_REWARD       = 1000 ether;
-    uint16  public constant MAX_FEE_BPS      = 200;
+    uint256 public constant MIN_DEPOSIT = 0.0001 ether;
+    uint256 public constant MAX_REWARD = 1000 ether;
+    uint16 public constant MAX_FEE_BPS = 200;
     uint256 public constant DISPUTE_DEPOSIT_BPS = 50;
     uint256 public constant MIN_DISPUTE_DEPOSIT = 0.01 ether;
     uint256 public constant MAX_DISPUTE_DEPOSIT = 5 ether;
-    uint256 public constant REP_GRANT_DELAY  = 2 days;
-    uint256 public constant REP_AUTHOR_OK    = 30;
+    uint256 public constant REP_GRANT_DELAY = 2 days;
+    uint256 public constant REP_AUTHOR_OK = 30;
     uint256 public constant REP_VALIDATOR_OK = 1;
 
-    uint256 public constant JUROR_STAKE      = 0.5 ether;
-    uint256 public constant COMMIT_WINDOW    = 2 days;
-    uint256 public constant REVEAL_WINDOW    = 1 days;
+    uint256 public constant JUROR_STAKE = 0.5 ether;
+    uint256 public constant COMMIT_WINDOW = 2 days;
+    uint256 public constant REVEAL_WINDOW = 1 days;
     /// @dev S-3: доля депозита инстанции, идущая жюри этой инстанции.
     uint256 public constant JUROR_REWARD_BPS = 1000;
     uint256 public constant WINNER_SHARE_BPS = 5000;
@@ -52,7 +52,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard, Pausable {
     /// @dev S-3: окно на апелляцию после решения инстанции.
     uint256 public constant APPEAL_WINDOW = 2 days;
 
-    uint256 public constant SEED_DELAY  = 5;
+    uint256 public constant SEED_DELAY = 5;
     uint256 public constant SEED_WINDOW = 240;
 
     /// @dev Сколько PENDING-работа может висеть без валидации, прежде чем
@@ -65,8 +65,8 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard, Pausable {
         address owner;
         uint256 reward;
         uint256 depositAmount;
-        uint16  feeBps;
-        bool    active;
+        uint16 feeBps;
+        bool active;
         /// @dev Неизрасходованный эскроу наград в WORK.
         uint256 rewardEscrow;
     }
@@ -74,13 +74,21 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard, Pausable {
     uint256 public projectCount;
     mapping(uint256 => Project) public projects;
 
-    enum WorkStatusV6 { NONE, PENDING, APPROVED_PENDING, APPROVED, REJECTED, DISPUTED, CANCELLED }
+    enum WorkStatusV6 {
+        NONE,
+        PENDING,
+        APPROVED_PENDING,
+        APPROVED,
+        REJECTED,
+        DISPUTED,
+        CANCELLED
+    }
 
     struct Work {
         uint256 projectId;
         address author;
-        string  uri;
-        uint8   difficulty;
+        string uri;
+        uint8 difficulty;
         WorkStatusV6 status;
         uint256 deposit;
         address validatorOf;
@@ -137,7 +145,7 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard, Pausable {
     struct Dispute {
         uint256 workId;
         address initiator;
-        string  reasonURI;
+        string reasonURI;
         uint256 createdAt;
         uint256 commitDeadline;
         uint256 revealDeadline;
@@ -152,13 +160,13 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard, Pausable {
         /// @dev Депозит инстанции 0 (база для расчёта апелляционного взноса).
         uint256 baseDeposit;
         /// @dev Текущая инстанция (0..MAX_APPEALS).
-        uint8   round;
+        uint8 round;
         /// @dev Кому уйдёт накопленный pot при финализации.
         address winnerSide;
         /// @dev Сторона, вправе подать апелляцию (проигравшая инстанцию).
         address loser;
         /// @dev Решение последней решённой инстанции.
-        bool    lastAuthorWins;
+        bool lastAuthorWins;
         /// @dev Дедлайн апелляции после решения инстанции.
         uint256 appealDeadline;
         /// @dev Накоплено финальному победителю (winner-share + unallocated
@@ -217,7 +225,9 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard, Pausable {
     event RepGrantQueued(address indexed user, uint256 amount, uint256 eta);
     event RepGrantCancelled(address indexed user);
     event WorkSubmitted(uint256 indexed workId, uint256 indexed projectId, address indexed author, uint256 deposit);
-    event WorkApprovedPending(uint256 indexed workId, address indexed validator, uint256 disputeWindowEnd, uint256 escrow);
+    event WorkApprovedPending(
+        uint256 indexed workId, address indexed validator, uint256 disputeWindowEnd, uint256 escrow
+    );
     event WorkRejected(uint256 indexed workId, address indexed validator);
     event WorkCancelled(uint256 indexed workId, address indexed author, uint256 refund);
     event WorkFinalized(uint256 indexed workId, address indexed author, uint256 payout, uint256 fee);
@@ -228,9 +238,13 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard, Pausable {
     event RewardEscrowReturned(uint256 indexed workId, uint256 amount);
     event DisputeOpened(uint256 indexed disputeId, uint256 indexed workId, address indexed initiator, string reasonURI);
     event JuryAssigned(uint256 indexed disputeId, uint256 jurySize);
-    event DisputeAppealed(uint256 indexed disputeId, uint8 round, address indexed appellant, uint256 deposit, uint256 jurySize);
+    event DisputeAppealed(
+        uint256 indexed disputeId, uint8 round, address indexed appellant, uint256 deposit, uint256 jurySize
+    );
     event DisputeCancelled(uint256 indexed disputeId, uint256 refund);
-    event DisputeResolved(uint256 indexed disputeId, DisputeStatus status, uint256 votesForAuthor, uint256 votesForValidator);
+    event DisputeResolved(
+        uint256 indexed disputeId, DisputeStatus status, uint256 votesForAuthor, uint256 votesForValidator
+    );
     event DisputeFinalized(uint256 indexed disputeId, DisputeStatus status, uint256 winnerAccrued);
     event RepSlashed(address indexed user, uint256 amount);
     event JurorJoined(address indexed juror, uint256 stake);
@@ -577,7 +591,9 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard, Pausable {
                 activeJurors.pop();
                 break;
             }
-            unchecked { ++i; }
+            unchecked {
+                ++i;
+            }
         }
     }
 
@@ -659,7 +675,9 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard, Pausable {
             if (_isEligible(candidate, w, pOwner, d.initiator, joinCutoff)) {
                 eligible[eligibleCount++] = candidate;
             }
-            unchecked { ++i; }
+            unchecked {
+                ++i;
+            }
         }
         if (eligibleCount < s) revert NotEnoughJurors();
 
@@ -675,7 +693,9 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard, Pausable {
             d.jury[i] = chosen;
             lockedStakes[chosen] = JUROR_STAKE;
             totalLockedStakes += JUROR_STAKE;
-            unchecked { ++i; }
+            unchecked {
+                ++i;
+            }
         }
 
         d.juryAssigned = true;
@@ -849,7 +869,9 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard, Pausable {
             delete d.commits[juror];
             delete d.revealed[juror];
             delete d.revealedAuthor[juror];
-            unchecked { ++i; }
+            unchecked {
+                ++i;
+            }
         }
 
         d.round = uint8(newRound);
@@ -977,7 +999,9 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard, Pausable {
             } else if (decided) {
                 majorityCount++;
             }
-            unchecked { ++i; }
+            unchecked {
+                ++i;
+            }
         }
 
         if (decided) {
@@ -988,7 +1012,9 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard, Pausable {
                     paid += per;
                     _credit(juror, per);
                 }
-                unchecked { ++i; }
+                unchecked {
+                    ++i;
+                }
             }
             // Вариант D: protocolCut (40%) = 20% победителю + 20% казне;
             // без сжигания. Победителю также — winner-share + нераспределённый
@@ -1004,7 +1030,9 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard, Pausable {
                     paid += per;
                     _credit(juror, per);
                 }
-                unchecked { ++i; }
+                unchecked {
+                    ++i;
+                }
             }
         }
     }
@@ -1053,7 +1081,9 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard, Pausable {
         uint256 s = d.jury.length;
         for (uint256 i; i < s;) {
             if (who == d.jury[i]) return true;
-            unchecked { ++i; }
+            unchecked {
+                ++i;
+            }
         }
         return false;
     }
@@ -1076,31 +1106,25 @@ contract WorkRegistryV6 is Ownable2Step, ReentrancyGuard, Pausable {
         return seedBlock > SEED_DELAY ? seedBlock - SEED_DELAY : 0;
     }
 
-    function _isEligible(
-        address candidate,
-        Work storage w,
-        address pOwner,
-        address initiator,
-        uint256 joinCutoff
-    ) internal view returns (bool) {
-        return isJuror[candidate] && lockedStakes[candidate] == 0
-            && jurorJoinedBlock[candidate] < joinCutoff
-            && rep[candidate] >= MIN_JURY_REP
-            && !_isStakeholder(candidate, w, pOwner, initiator);
+    function _isEligible(address candidate, Work storage w, address pOwner, address initiator, uint256 joinCutoff)
+        internal
+        view
+        returns (bool)
+    {
+        return isJuror[candidate] && lockedStakes[candidate] == 0 && jurorJoinedBlock[candidate] < joinCutoff
+            && rep[candidate] >= MIN_JURY_REP && !_isStakeholder(candidate, w, pOwner, initiator);
     }
 
     /// @dev Число арбитров, прошедших фильтр assignJury. Нужно cancelDispute,
     ///      чтобы разрешить досрочную отмену при недоборе жюри (F-6).
-    function _eligibleCount(Dispute storage d, Work storage w, address pOwner)
-        internal
-        view
-        returns (uint256 count)
-    {
+    function _eligibleCount(Dispute storage d, Work storage w, address pOwner) internal view returns (uint256 count) {
         uint256 poolSize = activeJurors.length;
         uint256 joinCutoff = _joinCutoff(d.seedBlock);
         for (uint256 i; i < poolSize;) {
             if (_isEligible(activeJurors[i], w, pOwner, d.initiator, joinCutoff)) ++count;
-            unchecked { ++i; }
+            unchecked {
+                ++i;
+            }
         }
     }
 
