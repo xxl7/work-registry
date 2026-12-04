@@ -45,8 +45,10 @@ deploy log + slither, `b8d59aa` fork-smoke, `9e4158f` PROTOCOL.md.
   у всех трёх владельцев код `0xef0100…` → делегат `0x63c0…e32b`).
 
 Осталось по пункту:
-1. Прогнать через Safe UI: pause → check → unpause (pause `0x8456cb59`,
-   unpause `0x3f4ba83a` на реестре), те же проверки, что в PROTOCOL.md этапа 6.
+1. ✅ Pause-цикл через Safe — сделано 2026-12-04: `pause()` tx `0x45e8…4ae7`
+   (блок 12268744, `paused()=true`), `unpause()` tx `0x0da1…b299` (блок
+   12268778, `paused()=false`); оба исполнены `0x8dbF…3216`, Safe-nonce 3.
+   Owner-функция реально управляется консенсусом 2-of-3.
 2. Обновить фронт: `sendTx` в `index.html` должен работать через Safe
    (Safe App Provider / подтверждения через Safe UI).
    → Реализовано 2026-12-04: в `index.html` добавлен ленивый CDN-загрузчик
@@ -61,8 +63,9 @@ deploy log + slither, `b8d59aa` fork-smoke, `9e4158f` PROTOCOL.md.
    standalone-путь не сломан, таймаут-фоллбэк не зависает (iframe-тест).
    Осталось: живой прогон как Safe App (Apps → My custom apps →
    `http://localhost:8080`).
-3. Обновить fork-тесты: registry.owner теперь Safe — `testFork_RegistryLinkage`
-   ожидает OWNER-EOA и `vm.prank(OWNER)` для паузы → заменить на SAFE.
+3. ✅ Обновить fork-тесты — сделано (`44cdd52`): `testFork_RegistryLinkage`
+   ожидает SAFE, pause-матрица через `vm.prank(SAFE)` (эквивалент
+   execTransaction), 4/4 PASS на живом форке с owner=Safe.
 4. Только после этого повторить схему на mainnet.
 5. Опционально Timelock между Safe и контрактом (delay 24-48h) для
    owner-функций — дороже в поддержке, решение не принято.
