@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>WorkRegistry V6.10.1 | Web3 Contribution Protocol</title>
+    <title>WorkRegistry V6.11-VRF | Web3 Contribution Protocol</title>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
     <script src="https://cdnjs.cloudflare.com/ajax/libs/ethers/6.7.0/ethers.umd.min.js"></script>
     <script type="module">
@@ -155,7 +155,7 @@
 <body>
 
     <header>
-        <div class="logo">🛡️ WorkRegistry V6.11 <span data-i18n="subtitle">Escrow + Arbitration</span> <span id="pauseBadge" class="status-badge status-rejected hidden" data-i18n="paused_badge">PAUSED</span></div>
+        <div class="logo">🛡️ WorkRegistry V6.11-VRF <span data-i18n="subtitle">Escrow + Arbitration</span> <span id="pauseBadge" class="status-badge status-rejected hidden" data-i18n="paused_badge">PAUSED</span></div>
         <div class="header-controls">
             <button class="btn-refresh" onclick="loadData()" data-i18n="refresh">Обновить</button>
             <button class="btn-lang" id="langBtn" onclick="toggleLang()">EN</button>
@@ -438,7 +438,7 @@
         }
 
         // ===================== КОНФИГ =====================
-        const CONTRACT_ADDRESS = "0x50121a8d13D3fDc6bb4822Ec8CB7A02477F8dAC3"; // Registry V6.11 (Sepolia)
+        const CONTRACT_ADDRESS = "0x4E60ac7b35BF6367fdd676Ca23895070568aD0B1"; // SeedVRFRegistry (V6.11 + VRF v2.5, Sepolia; owner=Safe)
         const TOKEN_ADDRESS = "0xAa6ADC0FCF31084D3aaC60E88B35287649844c01";    // WORK (Sepolia)
         const RPC_URL = "https://eth-sepolia-rpc.publicnode.com";
         const EXPLORER = "https://sepolia.etherscan.io";

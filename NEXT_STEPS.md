@@ -153,6 +153,25 @@ deploy log + slither, `b8d59aa` fork-smoke, `9e4158f` PROTOCOL.md.
 - Осталось: обновить `CONTRACT_ADDRESS` в `index.html` → fork-smoke по новому
   адресу → live-смоук ensure→fulfill→assign на реальном споре.
 
+### 3b. Фронт + fork-smoke + верификация ✅ (2026-12-04)
+
+- `index.html`: `CONTRACT_ADDRESS` → `0x4E60ac7b…71CA`, заголовок/title —
+  «V6.11-VRF». Внимание: новый реестр девственно чист (0 проектов/споров/
+  арбитров) — прежнее состояние жило в старом реестре `0x5012…`.
+- `test/fork/ForkSmokeVRF.t.sol` — 2/2 PASS на форке: линковка (токен,
+  owner=Safe, vrf-иммутабельные) + **запрос принят живым координатором**:
+  `ensureVrfSeed` на форке → координатор валидирует consumer/подписку/
+  native-баланс/keyHash → requestId записан, фоллбэк НЕ включился. Так
+  вся live-конфигурация VRF подтверждена сквозняком без траты средств
+  (оплата VRF списывается только при исполнении). Старый ForkSmoke
+  (реестр `0x5012…`) тоже 4/4 PASS.
+- Etherscan: SeedVRFRegistry **Verified**
+  (`https://sepolia.etherscan.io/address/0x4e60ac7b35bf6367fdd676ca23895070568ad0b1#code`,
+  v0.8.24, конструктор-аргументы записаны; ключ ETHERSCAN_API_KEY из .env).
+- Осталось: **live-смоук** — реальный спор на новом реестре → ensureVrfSeed →
+  исполнение оракулом (~0.01-0.02 ETH из подписки) → assignJury по
+  VRF-слову. Затем по желанию: обновление референсов старого реестра.
+
 ### 4. Решение по UUPS-прокси — РЕШЕНО 2026-12-04: вариант A (без прокси)
 
 Для mainnet v1 — чистый деплой, UUPS отложен до реальной потребности.
