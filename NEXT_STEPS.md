@@ -29,23 +29,31 @@ deploy log + slither, `b8d59aa` fork-smoke, `9e4158f` PROTOCOL.md.
 Проверено: `forge fmt --check` чистый; 123 теста PASS; fork-сьют 4/4 PASS
 на anvil-форке Sepolia (publicnode, блок 12267684).
 
-### 2. Owner → Safe + Timelock (первый приоритет)
+### 2. Owner → Safe + Timelock (первый приоритет) — Safe готов, ownership передан ✅ (2026-12-04)
 
-Сейчас owner — EOA `0x5735…D61`: потеря ключа = потеря контракта,
-а pause/unpause/grantRep висят на одном ключе.
+Сделано:
+- Safe `worktok`: `0x4C6E76a56051a2E10a3aA008D98bcf53908A354a` (Sepolia),
+  Safe **v1.5.0**, threshold **2-of-3**, владельцы: `0x5735…5D61`, `0x8dbF…3216`,
+  `0x3963…f406`. Деплой: `createProxyWithNonce` tx `0xf381bbdc…e70ec3`
+  (фабрика `0x14f2982d…65e7b`).
+- Ownership реестра `0x5012…dAC3` → Safe. Реестр Ownable2Step: EOA отправила
+  `transferOwnership(Safe)` tx `0x0724d7d1a4bb…`, затем Safe исполнила
+  `acceptOwnership()` через Transaction Builder (custom data `0x79ba5097`),
+  Safe-nonce = 1. Проверено по RPC: `owner()`=Safe, `pendingOwner()`=0x0.
+- Нюанс: Safe Shield пометил EOA `0x5735…` как «malicious» на экране ревью —
+  ложное срабатывание (вероятно, эвристика на EIP-7702-делегации MetaMask:
+  у всех трёх владельцев код `0xef0100…` → делегат `0x63c0…e32b`).
 
-Пошагово:
-1. Развернуть Safe (сначала на Sepolia!): apps.safe.global, threshold 2-of-3
-   (минимум), владельцы — один из них `0x5735…D61`.
-2. `cast send 0x5012… "transferOwnership(address)" <SAFE>` с текущего EOA.
-3. Прогнать через Safe UI: pause → check → unpause (те же проверки из
-   PROTOCOL.md этапа 6, но подписи собирает Safe).
-4. Обновить фронт: у ethers.js подпись уйдёт через Safe SDK/wallet — проверить,
-   что `sendTx` в `index.html` корректно работает с Safe (лучше добавить
-   поддержку Safe App Provider).
-5. Только после этого повторить на mainnet.
-6. Опционально Timelock между Safe и контрактом (delay 24-48h) для
-   owner-функций — дороже в поддержке, решение принять.
+Осталось по пункту:
+1. Прогнать через Safe UI: pause → check → unpause (pause `0x8456cb59`,
+   unpause `0x3f4ba83a` на реестре), те же проверки, что в PROTOCOL.md этапа 6.
+2. Обновить фронт: `sendTx` в `index.html` должен работать через Safe
+   (Safe App Provider / подтверждения через Safe UI).
+3. Обновить fork-тесты: registry.owner теперь Safe — `testFork_RegistryLinkage`
+   ожидает OWNER-EOA и `vm.prank(OWNER)` для паузы → заменить на SAFE.
+4. Только после этого повторить схему на mainnet.
+5. Опционально Timelock между Safe и контрактом (delay 24-48h) для
+   owner-функций — дороже в поддержке, решение не принято.
 
 ### 3. VRF для `_seed()` (второй приоритет)
 
