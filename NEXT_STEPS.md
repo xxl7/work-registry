@@ -122,14 +122,36 @@ deploy log + slither, `b8d59aa` fork-smoke, `9e4158f` PROTOCOL.md.
   `slither-seedvrf-report.txt`.
 
 **Осталось (live-часть):**
-1. Создать подписку v2.5 на Sepolia: можно on-chain через cast от owner-EOA —
-   `createSubscription()` на координаторе → `addConsumer(subId, <registry>)` →
-   `fundSubscriptionWithNative{value}(subId)`; UI vrf.chain.link — альтернатива.
-2. Задеплоить SeedVRFRegistry (nativePayment=true — проще в тестнете), обновить
-   `CONTRACT_ADDRESS` в `index.html`, прогнать fork-smoke, провести
-   ensure→fulfill→assign на живом координаторе.
+1-2. ✅ Подписка создана и реестр задеплоен — см. 3a ниже.
 3. НЕ убирать blockhash-фоллбэк: он страхует споры, если подписка осушена
    между запросом и исполнением (тогда окно SeedExpired → cancel → переоткрытие).
+
+### 3a. Live-деплой SeedVRFRegistry на Sepolia ✅ (2026-12-04)
+
+- **Реестр: `0x4E60ac7b35BF6367fdd676Ca23895070568aD0B1`** — SeedVRFRegistry,
+  owner = **Safe 2-of-3** (`0x4C6E76…354a`) с рождения, nativePayment=true,
+  keyHash 500 gwei, disputeCount=0, код 23 632 B.
+- **Подписка: subId `114101360327175305765793752454323071225172603349128324532398262593015888325605`**
+  (owner = EOA `0x5735…` — только управление consumer'ами, не влияет на
+  реестр), consumer = реестр, native-баланс **0.1 ETH**. Проверено
+  `getSubscription` на живом координаторе.
+- **Урок (важно для mainnet): НЕ доверять createSubscription-возврату внутри
+  broadcast-скрипта.** v2.5 subId = хэш(отправитель, глобальный счётчик);
+  между якорем симуляции и майнингом счётчик сдвинулся — первый деплой
+  (`0x9536D2a0…71CA`) получил вшитый НЕСУЩЕСТВУЮЩИЙ subId (1.217e76 вместо
+  реального 1.14e77) и теперь мёртв (не использовать, средств в нём нет).
+  Правильный паттерн: подписку создавать ОТДЕЛЬНО (cast send), реальный subId
+  из события `SubscriptionCreated` передавать в деплой через `VRF_SUB_ID`.
+- Мусор от неудачных попыток (безвредно, средств нет): реестр `0x9536D2a0…`
+  (богус-subId), подписка `98398039456315920563919427467658873593147631814627191243986538805533457458168`
+  (orphan, создана второй попыткой), подписка от third attempt — не создавалась
+  (VRF_SUB_ID). Отмена подписок опциональна.
+- RPC-заметки: publicnode дрогнул на привязке блока (anchored block not found);
+  Tenderly gateway стабилен. **Delegated-аккаунты (EIP-7702, все наши EOA) на
+  gateway: параллельная отправка пачки транзакций запрещена (gapped-nonce /
+  in-flight limit) — broadcast только с `--slow`.**
+- Осталось: обновить `CONTRACT_ADDRESS` в `index.html` → fork-smoke по новому
+  адресу → live-смоук ensure→fulfill→assign на реальном споре.
 
 ### 4. Решение по UUPS-прокси — РЕШЕНО 2026-12-04: вариант A (без прокси)
 
