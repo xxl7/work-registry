@@ -187,6 +187,11 @@ deploy log + slither, `b8d59aa` fork-smoke, `9e4158f` PROTOCOL.md.
   (0x3E25…/0x96d5…/0xF272…) — queueRepGrant(100), readyAt =
   **1796745264 ≈ 08.12 ~13:54 UTC**. 8 декабря: Safe-батч `executeRepGrant`
   ×3 (calldata `0x180ce1db…` для трёх адресов) → полный живой цикл.
+- **executeRepGrant ×3 исполнены 08.12** (script/SafeExecuteRepGrants.s.sol:
+  EIP-712 подписи двух владельцев собраны vm.sign, execTransaction через
+  --slow; rep JUROR1-3 = 100). Остаток смоука: ETH на стейки арбитров
+  (0.5 ETH × 3 — JUROR-кошельки не пополнены, ~0.01-0.06 ETH) → becomeJuror
+  ×3 → спор → ensureVrfSeed → исполнение Chainlink → жюри → голоса.
 
 ### 4. Решение по UUPS-прокси — РЕШЕНО 2026-12-04: вариант A (без прокси)
 
