@@ -168,9 +168,23 @@ deploy log + slither, `b8d59aa` fork-smoke, `9e4158f` PROTOCOL.md.
 - Etherscan: SeedVRFRegistry **Verified**
   (`https://sepolia.etherscan.io/address/0x4e60ac7b35bf6367fdd676ca23895070568ad0b1#code`,
   v0.8.24, конструктор-аргументы записаны; ключ ETHERSCAN_API_KEY из .env).
-- Осталось: **live-смоук** — реальный спор на новом реестре → ensureVrfSeed →
-  исполнение оракулом (~0.01-0.02 ETH из подписки) → assignJury по
-  VRF-слову. Затем по желанию: обновление референсов старого реестра.
+- **Live-смоук 08.12 — статус «ждёт оракул»:** прe-dispute готов (pid=2,
+  wid=0 REJECTED `0x8dbF`-ом, окно ре-диспута до ~09.12 13:05 UTC), спор
+  did=0 открыт (депозит 0.01 ETH автора), ensureVrfSeed → requestId
+  `5168…43594` ПРИНЯТ живым координатором (pendingRequestExists=true,
+  фоллбэк=false), но за 5+ мин/205+ блоков НЕ исполнен. Диагноз: оракульная
+  сеть на координаторе `0x9DdfaCa8…68B1B` молчит — последнее чужое
+  исполнение (RandomWordsFulfilled) было 07.12 ~22:50 UTC, после — ноль.
+  Контракт жив, off-chain сеть спит/отключена.
+- Окно assignJury (seedBlock+240) закрылось без слова — но cancelDispute
+  РАЗРЕШЁН только после закрытия окна reject (DisputeWindowOpen): спор остаётся
+  открытым на ночь, отмена + возврат 0.01 ETH — **09.12 после ~13:05 UTC**,
+  затем сразу re-dispute (окно продлится +24 ч от отмены) → ensure → поллинг.
+- 09.12 после ~13:05 UTC: cancelDispute(0) автором → re-dispute →
+  ensureVrfSeed → поллинг слова (если оракул проснётся). Если оракул мёртв
+  долго — решение: ждать / деградацию в blockhash не форсировать (fallback
+  включается только на revert запроса; PendingVrfSeed-цикл контракт умеет
+  штатно: SeedExpired → cancel → re-dispute).
 - **Live-смоук, прe-dispute готово (08.12):** pid=2 (reward 1 WORK в эскроу,
   deposit 0.001 ETH, fee 200; первые два проекта pid=0/1 — брак автора сессии:
   depositAmount передавался 1e18 вместо 1e15, вылечено
