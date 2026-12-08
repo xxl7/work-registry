@@ -171,6 +171,15 @@ deploy log + slither, `b8d59aa` fork-smoke, `9e4158f` PROTOCOL.md.
 - Осталось: **live-смоук** — реальный спор на новом реестре → ensureVrfSeed →
   исполнение оракулом (~0.01-0.02 ETH из подписки) → assignJury по
   VRF-слову. Затем по желанию: обновление референсов старого реестра.
+- **Live-смоук, прe-dispute готово (08.12):** pid=2 (reward 1 WORK в эскроу,
+  deposit 0.001 ETH, fee 200; первые два проекта pid=0/1 — брак автора сессии:
+  depositAmount передавался 1e18 вместо 1e15, вылечено
+  setProjectActive(false)+withdrawToken+перерегистрация), wid=0 от `0x3963`
+  (0.001 ETH), REJECT от `0x8dbF` (addValidator сделан). Окно спора 24 ч.
+  Блокеры: (1) арбитрам нужен стейк 0.5 ETH — кошельки JUROR1-3 пополнить до
+  ≥0.52 ETH (сейчас ~0.01), (2) Safe-батч executeRepGrant ×3 после
+  readyAt=1796745264, затем becomeJuror ×3 (JUROR_PK из .env), спор от автора
+  (депозит 0.01 ETH), ensureVrfSeed → исполнение оракула → assignJury.
 - REP-гранты для смоука: **батч 1 исполнен** tx `0xcf11a3e0…` (queue ×2) и
   **батч 2 исполнен** tx `0x6c12c73b…` (блок 12283192, Safe-nonce=5,
   исполнитель `0x8dbF…`): `executeRepGrant` — rep `0x8dbF…`=200,
