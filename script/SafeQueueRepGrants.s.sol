@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.24;
+
+import {Script, console} from "forge-std/Script.sol";
+
+interface ISafe {
+    function nonce() external view returns (uint256);
+    function execTransaction(
+        address to,
+        uint256 value,
+        bytes calldata data,
+        uint8 operation,
+        uint256 safeTxGas,
+        uint256 baseGas,
+        uint256 gasPrice,
+        address gasToken,
+        address refundReceiver,
+        bytes calldata signatures
+    ) external payable returns (bool success);
+}
+
+interface IRegistryQueue {
+    function queueRepGrant(address user, uint256 amount) external;
+    function rep(address user) external view returns (uint256);
+}
+
+/// @dev Постановка REP-грантов в очередь через Safe 2-of-3 (EIP-712, vm.sign).
+///      Подписанты: AUTHOR_PK (0x3963) + PRIVATE_KEY (0x5735), отсортированы
+///      по возрастанию. Broadcast только с --slow (EIP-7702 аккаунты).
+contract SafeQueueRepGrants is Script {
+    address constant SAFE = 0x4C6E76a56051a2E10a3aA008D98bcf53908A354a;
+    address constant REGISTRY = 0xe75Db62982C5d1A708D7803D66d909bdCE87f033;
+    uint256 constant CHAIN_ID = 11155111;
+
+    bytes32 constant DOMAIN_TYPEHASH =
+        keccak256("EIP712Domain(uint256 chainId,address verifyingContract)");
+    bytes32 constant SAFE_TYPEHASH =
+        keccak256(
+            "SafeTx(address to,uint256 value,bytes data,uint8 operation,uint256 safeTxGas,uint256 baseGas,uint256 gasPrice,address gasToken,address refundReceiver,uint256 nonce)"
+        );
+
+    function run() external {
+        uint256 pk1 = _key("PRIVATE_KEY"); // 0x5735 (owner, executor)
+        uint256 pk0 = _key("AUTHOR_PK"); // 0x3963 (owner)
+        require(vm.addr(pk0) < vm.addr(pk1), "signers must be sorted ascending");
+
+        // валидатор + автор (по 200) и три арбитра (по 100)
+        address[5] memory users =
+            [0x8dbF26Ea6ebb00932FEA741D5a333F2458163216, 0x3963094267a18c0A9C4bee9e9899a79B212bf406, 0x3E25f7C7D3b55a95D54d7Ae8fec035F07ed0A029, 0x96d50e48378FC7108813B517936c5757A7D48e9b, 0xF272e572d7299eaDa429997a24B9b1a0076E96E4];
+        uint256[5] memory amounts = [uint256(200), 200, 100, 100, 100];
+
+        vm.startBroadcast(pk1);
+        for (uint256 i = 0; i < users.length; i++) {
+            bytes memory data = abi.encodeCall(IRegistryQueue.queueRepGrant, (users[i], amounts[i]));
+            uint256 nonce = ISafe(SAFE).nonce();
+            bytes32 domainSeparator = keccak256(abi.encode(DOMAIN_TYPEHASH, CHAIN_ID, SAFE));
+            bytes32 structHash =
+                keccak256(
+                    abi.encode(
+                        SAFE_TYPEHASH,
+                        REGISTRY,
+                        uint256(0),
+                        keccak256(data),
+                        uint8(0),
+                        uint256(0),
+                        uint256(0),
+                        uint256(0),
+                        address(0),
+                        address(0),
+                        nonce
+                    )
+                );
+            bytes32 digest = keccak256(abi.encodePacked(hex"1901", domainSeparator, structHash));
+
+            (uint8 v0, bytes32 r0, bytes32 s0) = vm.sign(pk0, digest);
+            (uint8 v1, bytes32 r1, bytes32 s1) = vm.sign(pk1, digest);
+            bytes memory signatures = abi.encodePacked(r0, s0, v0, r1, s1, v1);
+
+            ISafe(SAFE).execTransaction(REGISTRY, 0, data, 0, 0, 0, 0, address(0), address(0), signatures);
+            console.log("queueRepGrant:", users[i], amounts[i]);
+        }
+        vm.stopBroadcast();
+    }
+
+    function _key(string memory name) internal view returns (uint256 pk) {
+        string memory s = vm.envString(name);
+        if (bytes(s).length < 2 || (bytes(s)[0] != "0" || bytes(s)[1] != "x")) {
+            s = string.concat("0x", s);
+        }
+        bytes memory b = vm.parseBytes(s);
+        require(b.length == 32, "key must be 32 bytes");
+        for (uint256 i = 0; i < 32; i++) {
+            pk = (pk << 8) | uint8(b[i]);
+        }
+    }
+}

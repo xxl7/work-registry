@@ -69,8 +69,10 @@ contract SeedVRFRegistry is WorkRegistryV6 {
 
     /// @dev Минимум подтверждений (mainnet config: minimumRequestConfirmations = 3).
     uint16 private constant VRF_REQ_CONFIRMATIONS = 3;
-    /// @dev Газ колбэка (лимит координатора 2.5M; с запасом на рост жюри до 7).
-    uint32 private constant VRF_CALLBACK_GAS = 400_000;
+    /// @dev Газ колбэка. 400k был ПРОПУЩЕН оракул-джобом (запросы висели
+    ///      вечно при живой сети: чужие с 500k/1.5M исполнялись за минуты).
+    ///      1.5M — значение, подтверждённое исполнениями на этом координаторе.
+    uint32 private constant VRF_CALLBACK_GAS = 1_500_000;
 
     /// @dev extraArgs: EXTRA_ARGS_V1_TAG (keccak("VRF ExtraArgsV1")[:4] =
     ///      0x92fd1338) ++ abi.encode(nativePayment). Всегда тегируем —

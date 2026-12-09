@@ -168,23 +168,27 @@ deploy log + slither, `b8d59aa` fork-smoke, `9e4158f` PROTOCOL.md.
 - Etherscan: SeedVRFRegistry **Verified**
   (`https://sepolia.etherscan.io/address/0x4e60ac7b35bf6367fdd676ca23895070568ad0b1#code`,
   v0.8.24, конструктор-аргументы записаны; ключ ETHERSCAN_API_KEY из .env).
-- **Live-смоук 08.12 — статус «ждёт оракул»:** прe-dispute готов (pid=2,
-  wid=0 REJECTED `0x8dbF`-ом, окно ре-диспута до ~09.12 13:05 UTC), спор
-  did=0 открыт (депозит 0.01 ETH автора), ensureVrfSeed → requestId
-  `5168…43594` ПРИНЯТ живым координатором (pendingRequestExists=true,
-  фоллбэк=false), но за 5+ мин/205+ блоков НЕ исполнен. Диагноз: оракульная
-  сеть на координаторе `0x9DdfaCa8…68B1B` молчит — последнее чужое
-  исполнение (RandomWordsFulfilled) было 07.12 ~22:50 UTC, после — ноль.
-  Контракт жив, off-chain сеть спит/отключена.
-- Окно assignJury (seedBlock+240) закрылось без слова — но cancelDispute
-  РАЗРЕШЁН только после закрытия окна reject (DisputeWindowOpen): спор остаётся
-  открытым на ночь, отмена + возврат 0.01 ETH — **09.12 после ~13:05 UTC**,
-  затем сразу re-dispute (окно продлится +24 ч от отмены) → ensure → поллинг.
-- 09.12 после ~13:05 UTC: cancelDispute(0) автором → re-dispute →
-  ensureVrfSeed → поллинг слова (если оракул проснётся). Если оракул мёртв
-  долго — решение: ждать / деградацию в blockhash не форсировать (fallback
-  включается только на revert запроса; PendingVrfSeed-цикл контракт умеет
-  штатно: SeedExpired → cancel → re-dispute).
+- **Live-смоук 08-10.12 — статус: REP-цикл на новом реестре (2-дневный).**
+  Причина перезапуска: callbackGasLimit=400k СКИПАЛСЯ оракул-джобом (чужие с
+  500k/1.5M исполнялись за минуты; наш keyHash у всех одинаковый — верный).
+  Фикс: VRF_CALLBACK_GAS → **1_500_000**, редеплой — **актуальный реестр
+  `0xe75Db62982C5d1A708D7803D66d909bdCE87f033`** (owner=Safe, subId тот же,
+  подписка: 20 LINK + 0.2 ETH native). Прe-dispute на новом реестре готов:
+  pid=0 (reward 1 WORK, deposit 0.001 ETH), wid=0 PENDING (0x3963,
+  ipfs://live-smoke-vrf-2026).
+- REP на новом реестре — нули (экосистема REP живёт per-registry, не
+  переносится). Прe-dispute частично упёрся: addValidator/validateWork/
+  becomeJuror требуют REP. Сделано: Safe-скрипт `SafeQueueRepGrants.s.sol`
+  (EIP-712, 2-of-3) поставил очередь ×5: 0x8dbF=200, 0x3963=200,
+  JUROR1-3=100; **readyAt ≈ 1796901584 ≈ 10.12 19:15 UTC (22:15 МСК)**.
+- Арбитры JUROR1-3 стоят в пуле СТАРОГО реестра 0x4E60 (стейки 0.5 ETH ×3;
+  выход блокирован окном reject старого — `DisputeWindowOpen`, закрывается
+  **09.12 ~18:11 UTC**, после — `leaveJuror()` ×3 возвращает стейки;
+  JUROR2 баланс 0.60 — проверить его leave по tx-истории, Etherscan флапал).
+- **10.12 после ~19:15 UTC:** Safe-скрипт `SafeExecuteRepGrants.s.sol`
+  (расширить targets на 5 адресов) → rep 200/200/100/100/100 → арбитры
+  becomeJuror на 0xe75Db (стейки) → validateWork reject → спор →
+  ensureVrfSeed (1.5M gas) → исполнение → жюри → голоса.
 - **Live-смоук, прe-dispute готово (08.12):** pid=2 (reward 1 WORK в эскроу,
   deposit 0.001 ETH, fee 200; первые два проекта pid=0/1 — брак автора сессии:
   depositAmount передавался 1e18 вместо 1e15, вылечено
