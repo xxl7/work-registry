@@ -189,6 +189,89 @@ deploy log + slither, `b8d59aa` fork-smoke, `9e4158f` PROTOCOL.md.
   (расширить targets на 5 адресов) → rep 200/200/100/100/100 → арбитры
   becomeJuror на 0xe75Db (стейки) → validateWork reject → спор →
   ensureVrfSeed (1.5M gas) → исполнение → жюри → голоса.
+
+### 3c. СЕССИЯ 10.12 ВЕЧЕР — СМОУК НАШЁЛ БАГ. ПЛАН НА 11.12.
+
+**ГЛАВНЫЙ РЕЗУЛЬТАТ: VRF-цикл заработал живьём, но смоук вскрыл баг выбора
+жюри. Это находка уровня P0 — разобрать до mainnet.**
+
+**ЧТО ПРОИЗОШЛО (10.12 вечер):**
+1. LINK-заливка решила «мёртвый оракул»: подписке нужен баланс LINK > 0
+   (native-only подписки оракул СКИПАЕТ молча — запросы принимаются, никогда
+   не исполняются). 20 LINK через
+   `LINK.transferAndCall(coord, 20e18, abi.encode(subId))` → исполнения
+   мгновенные. Нативный баланс НЕ важен для пикапа (0.0001 ETH спишется
+   при исполнении). callbackGasLimit=400k НЕ проблема: запрос исполнен
+   success=true. Редеплой 0xe75Db (1.5M) был не обязателен, но пусть живёт.
+2. Спор did=2 (реестр 0x4E60) — окно закрылось без слова (до LINK), отменён
+   (депозит возвращён). Переоткрыт did=3... хронология спутана: итог —
+   **did=3 на 0x4E60: OPEN, juryAssigned=true, жюри =
+   [0x0000000000000000000000000000000000000020,
+    0x0000000000000000000000000000000000000003, 0xF272e572…96E4]**.
+3. **БАГ:** 0x20 и 0x3 — мусорные адреса (не в пуле, stake=0, rep=0,
+   isJuror=false). Пул при этом чистый: activeJurors=[J1, J2, J3] (0x3E25,
+   0x96d5, 0xF272), poolSize=3. Локальная симуляция выбора (Fisher-Yates из
+   V6 кода, seed=слово 1.708e76, did=3, round=0, address(this)=0x4E60,
+   eligible=[J1,J2,J3]) даёт ЧИСТУЮ перестановку [J3, J2, J1]. На цепи —
+   мусор. Значит eligible на цепи содержал мусор → activeJurors содержал
+   мусор на момент assign → следов churn'а пула (leaveJuror J2 удался,
+   J1/J3 упали DisputeWindowOpen, затем re-join ×3 при J1/J3 isJuror=true →
+   становились? — восстановить по событиям).
+4. Спор did=3 продолжаться не может (мусорные арбитры не проголосуют) —
+   quorum fail → resolve → CANCELLED с возвратами. Средства не теряются.
+
+**ПЛАН НА 11.12 (по порядку):**
+1. **Расследование бага (P0):**
+   - События пула на 0x4E60: `cast logs --from-block 12309000 --to-block
+     latest --address 0x4E60… <sig JurorJoined/JurorLeft> --rpc-url <rpc>`
+     — восстановить точный порядок join/leave/успехов-неудач.
+   - Repro-тест в Foundry: точная последовательность (becomeJuror ×3 →
+     leaveJuror с блокировкой окна у двоих → re-join ×3 → forced seed через
+     SeedOverrideRegistry-паттерн) → если жюри=[мусор] — баг
+     воспроизводится. Смотреть swap-pop в leaveJuror + индексы
+     activeJurors + swap-remove в assignJury.
+   - Если P0 подтверждён: фикс + тесты + слазить slither. НЕ mainnet
+     до фикса. База V6.11 байт-в-байт не трогать до фикса.
+2. **Чистка did=3:** автор вызывает `cancelDispute(3)` (окно reject wid=1
+   истекает 11.12 ~13:0x UTC — после этого cancel разрешён; если
+   DisputeWindowOpen — ждать окно). Возвраты в pendingWithdrawals автора →
+   `withdraw()`.
+3. **0xe75Db (реестр с 1.5M):** очередь REP ×5 СОЗРЕЛА (eta 1796901584+
+   ~11.12 01:36 UTC). Исполнить: `forge script
+   script/SafeExecuteRepGrants.s.sol --rpc-url
+   https://gateway.tenderly.co/public/sepolia --private-key
+   $env:PRIVATE_KEY --broadcast --slow` (REGISTRY в скрипте УЖЕ 0xe75Db,
+   targets 5 адресов УЖЕ расширены). rep станет 200/200/100×3.
+4. **Решение по реестрам:** если баг в базовом V6.11 — фиксят код, новый
+   деплой поверх (REP на 0xe75Db уже зрелый — 0xe75Db становится главным;
+   0x4E60 — архив: стейки арбитров вывести leaveJuror+withdraw).
+   Фронт CONTRACT_ADDRESS — за реестром.
+5. **Повторный смоук** после фикса: полный цикл на актуальном реестре
+   (схема: регистрация → работа → reject → спор → ensure → LINK-подписка
+   исполняет за минуты → assignJury → жюри из слова → commit/reveal →
+   resolve). Сверка solvency.
+6. **Гигиена:** подписка 0xfc4314d3…abe5: 20 LINK + ~0.2 ETH native, owner
+   0x5735, consumers [0x4E60, 0xe75Db] — после финального выбора реестра
+   убрать лишнего consumer (removeConsumer) и лишний ETH.
+
+**КОМАНДЫ/АДРЕСА БЕЗ ПЕРЕСЧЁТА:**
+- Реестры: 0x4E60ac7b…71CA (старый, REP готов, баг-жюри в did=3),
+  0xe75Db629…f033 (новый 1.5M, REP зреет/зрел, пустой).
+- Подписка VRF: uint256 subId
+  0xfc4314d3460ae4a02fbd3f723f13166bbc7561a2e3b4fe4ec2f75ad0ce7dabe5,
+  owner 0x5735…, координатор 0x9DdfaCa8183c41ad55329BdeeD9F6A8d53168B1B,
+  keyHash 0x787d74ca…77ae, LINK 0x779877A7…4624789.
+- Ключи в .env: PRIVATE_KEY(0x5735/owner+sub-owner), AUTHOR_PK(0x3963),
+  VALIDATOR_PK(0x8dbF), JUROR1-3_PK. Балансы арбитров после recovery:
+  0.56/1.10/0.56 ETH.
+- Старые requestId (orphan слова, слово бесполезно для отменённых споров):
+  0x72427679…baa, 0x9d04b641…b74d, 0x3d1b44d3…ac20, 6.933e76 (ensure(4)
+  по несуществующему спору).
+- Safe: 0x4C6E76…354a, nonce ~13+. Скрипты: SafeExecuteRepGrants,
+  SafeQueueRepGrants (REGISTRY=0xe75Db), DeployVRF (VRF_SUB_ID env).
+- Ошибки-маркеры: DisputeWindowOpen (окно reject), TimelockNotReady,
+  NothingToRetry (очередь пуста/не тот реестр), DisputeWindowClosed,
+  ProjectInactive.
 - **Live-смоук, прe-dispute готово (08.12):** pid=2 (reward 1 WORK в эскроу,
   deposit 0.001 ETH, fee 200; первые два проекта pid=0/1 — брак автора сессии:
   depositAmount передавался 1e18 вместо 1e15, вылечено
