@@ -31,7 +31,7 @@ interface IRegistryRep {
 ///      Broadcast ТОЛЬКО с --slow (EIP-7702 аккаунты не терпят параллель).
 contract SafeExecuteRepGrants is Script {
     address constant SAFE = 0x4C6E76a56051a2E10a3aA008D98bcf53908A354a;
-    address constant REGISTRY = 0x4E60ac7b35BF6367fdd676Ca23895070568aD0B1;
+    address constant REGISTRY = 0xe75Db62982C5d1A708D7803D66d909bdCE87f033;
     uint256 constant CHAIN_ID = 11155111;
 
     bytes32 constant DOMAIN_TYPEHASH =
@@ -41,21 +41,17 @@ contract SafeExecuteRepGrants is Script {
             "SafeTx(address to,uint256 value,bytes data,uint8 operation,uint256 safeTxGas,uint256 baseGas,uint256 gasPrice,address gasToken,address refundReceiver,uint256 nonce)"
         );
 
-    // Цели: JUROR1-3 (queueRepGrant(100) исполнены в Safe 06.12, зрелые)
-    address constant JUROR1 = 0x3E25f7C7D3b55a95D54d7Ae8fec035F07ed0A029;
-    address constant JUROR2 = 0x96d50e48378FC7108813B517936c5757A7D48e9b;
-    address constant JUROR3 = 0xF272e572d7299eaDa429997a24B9b1a0076E96E4;
-
+    // Цели: валидатор + автор (по 200) и три арбитра (по 100)
     function run() external {
+        address[5] memory USERS =
+            [0x8dbF26Ea6ebb00932FEA741D5a333F2458163216, 0x3963094267a18c0A9C4bee9e9899a79B212bf406, 0x3E25f7C7D3b55a95D54d7Ae8fec035F07ed0A029, 0x96d50e48378FC7108813B517936c5757A7D48e9b, 0xF272e572d7299eaDa429997a24B9b1a0076E96E4];
         uint256 pk1 = _key("PRIVATE_KEY"); // 0x5735 (owner, executor)
         uint256 pk0 = _key("AUTHOR_PK"); // 0x3963 (owner)
         require(vm.addr(pk0) < vm.addr(pk1), "signers must be sorted ascending");
 
-        address[3] memory targets = [JUROR1, JUROR2, JUROR3];
-
         vm.startBroadcast(pk1);
-        for (uint256 i = 0; i < targets.length; i++) {
-            address user = targets[i];
+        for (uint256 i = 0; i < USERS.length; i++) {
+            address user = USERS[i];
             bytes memory data = abi.encodeCall(IRegistryRep.executeRepGrant, (user));
             uint256 nonce = ISafe(SAFE).nonce();
             bytes32 domainSeparator = keccak256(abi.encode(DOMAIN_TYPEHASH, CHAIN_ID, SAFE));
