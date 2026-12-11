@@ -229,8 +229,29 @@ rep 0x8dbF=200, 0x3963=200, J1/J2/J3=100; pendingRepGrants все =0.
 
 **Следствие:** фикс/редеплой НЕ нужны (исходник корректен). 0xe75Db — главный
 реестр для смоука (1.5M, пуст, REP готов: арбитры могут becomeJuror).
-did=3 на 0x4E60 — выбор: довести до resolve (жюри [J3,J1,J2] живо,
-commitDeadline ≈ 12.12 ~23:20 UTC) или cancel.
+did=3 на 0x4E60 — РЕШЕНИЕ 11.12: доводим до resolve (см. runbook ниже).
+
+**RUNBOOK did=3 → resolve (голоса: все 3 ЗА АВТОРА, happy-path).**
+Коммиты ×3 исполнены 11.12: tx 0x69894e36…9bd7 (J1), 0xed48cba6…d897 (J2),
+0xb98edac5…eb72f (J3), блоки 0xbbef2a-d. commitHash хранится on-chain.
+Соль детерминированная: `salt_j = keccak256(pk_j ‖ uint256(3))`
+(pk 32B + did 32B, cast keccak). supportAuthor = true →
+`commit = keccak(0x01 ‖ salt ‖ did(32B) ‖ juror(20B))`.
+
+- 12.12 после ~23:20 UTC (commitDeadline 1797088824) — reveal ×3:
+  `$salt = cast keccak ($pk_hex + "0…03" (32B did))`;
+  `cast send 0x4E60… "revealVote(uint256,bool,bytes32)" 3 true $salt
+  --private-key JURORx_PK --rpc-url <sepolia>`. Окно до
+  revealDeadline 1797175224 ≈ 13.12 ~23:20 UTC.
+- 13.12 после ~23:20 UTC — `cast send … "resolveDispute(uint256)" 3` (кто
+  угодно). 3-0 → decided → RESOLVED_PENDING_APPEAL (round 0 < MAX_APPEALS=2),
+  loser = 0x8dbF (validator). Апелляция не подаём; через APPEAL_WINDOW
+  (2 дня, ~15.12) — `finalizeDispute(3)`: escrow wid=1 → автору 0x3963,
+  депозит распределяется, стейки J1-3 разблокируются.
+  Ускоренный вариант: автору разрешено НЕ апеллировать? — нет: finalize только
+  по APPEAL_WINDOW. (Потерпевший — 0x8dbF, апелляцию не подаёт.)
+- После финализации: `withdraw()` (pendingWithdrawals) у автора/жюри.
+  Далее leaveJuror ×3 на 0x4E60 (стейки вернуть) — 0x4E60 → архив.
 
 ### 3c-архив: СЕССИЯ 10.12 ВЕЧЕР — находка (впоследствии опровергнута)
 
