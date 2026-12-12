@@ -58,6 +58,28 @@ contract JurySelectionAuditTest is Test {
         }
     }
 
+    /// @notice Проверка формулы commit/reveal (WorkRegistryV6 строки 765):
+    ///         keccak256(abi.encodePacked(bool, bytes32, uint256, address)).
+    ///         Смоук 12.12 на 0xe75Db (did=0): коммиты записаны из cast keccak
+    ///         С 0x-ПРЕФИКСОМ (сырые байты). Этот тест закрепляет, что
+    ///         Solidity-упаковка совпадает с ручной: reveal с true пройдёт.
+    ///         Первый инцидент 11.12 (did=3 на 0x4E60): cast keccak БЕЗ 0x
+    ///         хэширует ASCII-строку — коммиты невалидны, невозвратимы
+    ///         (AlreadyVoted),.resolve → слэш стейков по неявке.
+    function test_RevealHashPackedLayoutMatchesManualBytes() public pure {
+        // did=0 (0xe75Db, смоук 12.12), голос ЗА АВТОРА (true).
+        uint256 salt1 = 0x0480a28035ee1d189d0eb67940a49250583f43b3d9ca2fac83344fec97e9dc18;
+        bytes32 h1 = keccak256(abi.encodePacked(true, bytes32(salt1), uint256(0), J1));
+        assertEq(
+            h1,
+            0x1d883741909cfce07a693021df9038cb63111d2cd5e3d0e96c0fa89c57393cda,
+            "commit J1 must equal on-chain value"
+        );
+        // Контроль на отвергающем голосе (false -> 0x00, 1 байт).
+        bytes32 h1false = keccak256(abi.encodePacked(false, bytes32(salt1), uint256(0), J1));
+        assertTrue(h1false != h1, "false-vote hash must differ");
+    }
+
     // --- точная логика WorkRegistryV6.assignJury (строки 684-699) ---
     function _selectJury(uint256 seedVal, uint256 disputeId, uint8 round) internal pure returns (address) {
         return _selectJuryFull(seedVal, disputeId, round)[0];

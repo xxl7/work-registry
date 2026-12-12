@@ -231,27 +231,58 @@ rep 0x8dbF=200, 0x3963=200, J1/J2/J3=100; pendingRepGrants все =0.
 реестр для смоука (1.5M, пуст, REP готов: арбитры могут becomeJuror).
 did=3 на 0x4E60 — РЕШЕНИЕ 11.12: доводим до resolve (см. runbook ниже).
 
-**RUNBOOK did=3 → resolve (голоса: все 3 ЗА АВТОРА, happy-path).**
-Коммиты ×3 исполнены 11.12: tx 0x69894e36…9bd7 (J1), 0xed48cba6…d897 (J2),
-0xb98edac5…eb72f (J3), блоки 0xbbef2a-d. commitHash хранится on-chain.
-Соль детерминированная: `salt_j = keccak256(pk_j ‖ uint256(3))`
-(pk 32B + did 32B, cast keccak). supportAuthor = true →
-`commit = keccak(0x01 ‖ salt ‖ did(32B) ‖ juror(20B))`.
+**RUNBOOK did=3 → ИНЦИДЕНТ 12.12 (операторская ошибка, документируем честно).**
+Коммиты ×3 11.12 были посчитаны `cast keccak` БЕЗ префикса 0x — cast трактует
+вход как ASCII-СТРОКУ, а не hex-байты (проверено: keccak "01" ≠ keccak "0x01").
+Сохранившиеся коммиты = keccak(ASCII) ≠ keccak(сырые байты), которые контракт
+считает в revealVote → InvalidReveal. Перезапись запрещена (AlreadyVoted).
+ИТОГ did=3 (терминален, переоткрытие wid=1 невозможно — окно истекло
+1797002184): после revealDeadline 1797175224 (13.12 ~23:20 UTC) —
+`resolveDispute(3)` → ветка «жюри не явилось»: стейки J1-3 (1.5 ETH) СЖИГАЮТСЯ,
+автору 0x3963 → unallocated (~0.002 из 0.01), wid=1 → REJECTED. Исполнить:
+resolve 13.12 после 23:20 UTC, затем withdraw() автора. 0x4E60 → архив.
 
-- 12.12 после ~23:20 UTC (commitDeadline 1797088824) — reveal ×3:
-  `$salt = cast keccak ($pk_hex + "0…03" (32B did))`;
-  `cast send 0x4E60… "revealVote(uint256,bool,bytes32)" 3 true $salt
-  --private-key JURORx_PK --rpc-url <sepolia>`. Окно до
-  revealDeadline 1797175224 ≈ 13.12 ~23:20 UTC.
-- 13.12 после ~23:20 UTC — `cast send … "resolveDispute(uint256)" 3` (кто
-  угодно). 3-0 → decided → RESOLVED_PENDING_APPEAL (round 0 < MAX_APPEALS=2),
-  loser = 0x8dbF (validator). Апелляция не подаём; через APPEAL_WINDOW
-  (2 дня, ~15.12) — `finalizeDispute(3)`: escrow wid=1 → автору 0x3963,
-  депозит распределяется, стейки J1-3 разблокируются.
-  Ускоренный вариант: автору разрешено НЕ апеллировать? — нет: finalize только
-  по APPEAL_WINDOW. (Потерпевший — 0x8dbF, апелляцию не подаёт.)
-- После финализации: `withdraw()` (pendingWithdrawals) у автора/жюри.
-  Далее leaveJuror ×3 на 0x4E60 (стейки вернуть) — 0x4E60 → архив.
+**УРОК (обязателен для reveal):** `cast keccak` принимает ТОЛЬКО 0x-префиксные
+hex-строки как сырые байты. Формула: salt = keccak(pk_bytes(32) ‖ did_bytes(32));
+commit = keccak(0x01/0x00(true/false, 1B) ‖ salt(32) ‖ did(32) ‖ juror(20)).
+Закреплено тестом `test_RevealHashPackedLayoutMatchesManualBytes` (3/3 PASS).
+
+**КОРРЕКТНЫЙ СМОУК 12.12 на 0xe75Db — did=0, ВСЁ ДО COMMIT-ФАЗЫ ИСПОЛНЕНО.**
+1. addValidator(0, 0x8dbF) от owner ✓ (isValidator=true).
+2. Пополнение: J1 +0.47 (tx 0x3cd1d4e9…6c48bc, баланс 0.53), J3 +0.47
+   (баланс 0.53). (Первый send J1 уехал из-за парсинга --json — учтено.)
+3. becomeJuror ×3 (стейк 0.5 ETH): J1 tx 0x92554cc2…9a61a (блок 12323129),
+   J2 0x8b77df43…4235, J3 0xd8d2e4d7…5474. Пул [J1, J2, J3]. (После стейков
+   балансы J1/J3 ≈ 0.03, J2 ≈ 0.10 — на газ хватает.)
+4. validateWork(0,0,0,false) от 0x8dbF → REJECTED, tx 0x90e74d50…81b
+   (блок 0xbc093d); депозит 0.001 → pendingWithdrawals автора. ВАЖНО: RPC
+   (publicnode) дважды вернул устаревшие значения сразу после tx — проверять
+   повторным чтением.
+5. openDispute(0, "live-smoke VRF corrected…") от автора, депозит 0.01 ETH,
+   tx 0xa7f7b85b…09d6 (блок 0xbc093f), createdAt 1797089220.
+6. ensureVrfSeed(0) tx 0x6160d85ceb07… (блок 0xbc0940): requestId
+   4.974e76 = 49746303434373530440171381260943937678783135220828117610274272015500364666901,
+   координатор принял (gas 1.5M, native=true). Слово исполнено ~1 мин:
+   vrfWordOf = 19105985202225951130528999320671017108806251137080641761234974289305728681369.
+7. assignJury(0) tx 0x755b1b2e…f1581 (блок 0xbc0949), seedBlock 12323140.
+   Жюри (СТОРАЖ, disputes slot 22, поле +17): [J3, J2, J1] — все реальных.
+8. commitVote(0, …) ×3 с КОРРЕКТНЫМИ хэшами (0x-префикс): J1 tx 0x5108f6f1…25ccb,
+   J2 0x3773a903…ef7894, J3 0x1b444cd8…434eb75. Соли: J1
+   0x0480a28035ee1d189d0eb67940a49250583f43b3d9ca2fac83344fec97e9dc18,
+   J2 0xadf7420a0bdfb233f8edeb9c2d1b043be3543c5fd1dd79c215a4a63fb70a55b6,
+   J3 0xe6f9f6b932b1fcae48ce4ecb200749bc81466b33b87fd21a42fea2cddb6934ca.
+   Голоса: все ЗА АВТОРА (true). Формула закреплена тестом 3/3 PASS.
+
+**ДАЛЬШЕ по did=0 (0xe75Db):**
+- 14.12 после ~14:46 UTC (commitDeadline 1797175612): revealVote ×3 —
+  `cast send 0xe75Db… "revealVote(uint256,bool,bytes32)" 0 true <salt>
+  --private-key JURORx_PK` (соли выше; salt = keccak(pk ‖ 32B(did=0))).
+- 15.12 после ~14:46 UTC (revealDeadline 1797262012): resolveDispute(0) —
+  3-0 → RESOLVED_PENDING_APPEAL, loser = 0x8dbF; апелляцию не подаём.
+- ~17.12 (APPEAL_WINDOW 2 дня): finalizeDispute(0) → escrow 1 WORK автору,
+  выплаты жюри, разблокировка стейков; затем withdraw() у получателей,
+  leaveJuror ×3 опционально.
+- Solvency-сверку выполнить после финализации (депозиты/escrow/стейки).
 
 ### 3c-архив: СЕССИЯ 10.12 ВЕЧЕР — находка (впоследствии опровергнута)
 
