@@ -274,17 +274,24 @@ commit = keccak(0x01/0x00(true/false, 1B) ‖ salt(32) ‖ did(32) ‖ juror(20)
    Голоса: все ЗА АВТОРА (true). Формула закреплена тестом 3/3 PASS.
 
 **ДАЛЬШЕ по did=0 (0xe75Db) — ТАЙМИНГИ ИСПРАВЛЕНЫ 14.12 (в докс от 12.12 была
-арифметическая ошибка: commitDeadline = createdAt + COMMIT_WINDOW (2 дня) =
-1797089220 + 172800 = 1797262020, а не 1797175612):**
-- 14.12 после ~15:27 UTC (commitDeadline 1797262020): revealVote ×3 —
-  `cast send 0xe75Db… "revealVote(uint256,bool,bytes32)" 0 true <salt>
-  --private-key JURORx_PK` (соли выше; salt = keccak(pk ‖ 32B(did=0))).
-- 15.12 после ~15:27 UTC (revealDeadline 1797348420): resolveDispute(0) —
+арифметическая ошибка; точные значения из disputes(0): commitDeadline
+1797262140, revealDeadline 1797348540 — дедлайны ставятся в assignJury,
+block.timestamp + 2d, а не в openDispute):**
+- ✅ 14.12 ~15:29 UTC: **REVEAL ×3 ИСПОЛНЕНЫ**: J1 tx 0x1bca31fb…12736f,
+  J2 0x1b9ab1fb…548b31, J3 0xd8cfbaf9…9fcf6d8a. On-chain: votesForAuthor=3,
+  votesForValidator=0, status=OPEN. Соли совпали с коммитами —
+  детерминированная схема (keccak(pk ‖ did)) работает.
+- 15.12 после ~15:29 UTC (revealDeadline 1797348540): resolveDispute(0) —
   3-0 → RESOLVED_PENDING_APPEAL, loser = 0x8dbF; апелляцию не подаём.
 - ~17.12 (APPEAL_WINDOW 2 дня от resolve): finalizeDispute(0) → escrow 1 WORK
   автору, выплаты жюри, разблокировка стейков; затем withdraw()/withdrawToken()
   у получателей, leaveJuror ×3 опционально.
 - Solvency-сверку выполнить после финализации (депозиты/escrow/стейки).
+
+**PS-УРОК 14.12 (PowerShell):** переменные регистронезависимы — `foreach
+($n in …)` ЗАТЕНЯЕТ `$N` (адрес реестра): внутри цикла cast получает
+TO=1/2/3. Мульти-sender батчи — БЕЗ циклов (по одному блоку на адрес),
+либо не называть loop-переменную `$n`/`$N`.
 
 **ИНЦИДЕНТ did=3 (0x4E60) ЗАКРЫТ 14.12.** resolveDispute(3) tx
 0xe14f7b5136e5700cfa7014c1b829619b587e507be3ce4b8d63f486be3f55275f →
