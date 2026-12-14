@@ -273,16 +273,26 @@ commit = keccak(0x01/0x00(true/false, 1B) ‖ salt(32) ‖ did(32) ‖ juror(20)
    J3 0xe6f9f6b932b1fcae48ce4ecb200749bc81466b33b87fd21a42fea2cddb6934ca.
    Голоса: все ЗА АВТОРА (true). Формула закреплена тестом 3/3 PASS.
 
-**ДАЛЬШЕ по did=0 (0xe75Db):**
-- 14.12 после ~14:46 UTC (commitDeadline 1797175612): revealVote ×3 —
+**ДАЛЬШЕ по did=0 (0xe75Db) — ТАЙМИНГИ ИСПРАВЛЕНЫ 14.12 (в докс от 12.12 была
+арифметическая ошибка: commitDeadline = createdAt + COMMIT_WINDOW (2 дня) =
+1797089220 + 172800 = 1797262020, а не 1797175612):**
+- 14.12 после ~15:27 UTC (commitDeadline 1797262020): revealVote ×3 —
   `cast send 0xe75Db… "revealVote(uint256,bool,bytes32)" 0 true <salt>
   --private-key JURORx_PK` (соли выше; salt = keccak(pk ‖ 32B(did=0))).
-- 15.12 после ~14:46 UTC (revealDeadline 1797262012): resolveDispute(0) —
+- 15.12 после ~15:27 UTC (revealDeadline 1797348420): resolveDispute(0) —
   3-0 → RESOLVED_PENDING_APPEAL, loser = 0x8dbF; апелляцию не подаём.
-- ~17.12 (APPEAL_WINDOW 2 дня): finalizeDispute(0) → escrow 1 WORK автору,
-  выплаты жюри, разблокировка стейков; затем withdraw() у получателей,
-  leaveJuror ×3 опционально.
+- ~17.12 (APPEAL_WINDOW 2 дня от resolve): finalizeDispute(0) → escrow 1 WORK
+  автору, выплаты жюри, разблокировка стейков; затем withdraw()/withdrawToken()
+  у получателей, leaveJuror ×3 опционально.
 - Solvency-сверку выполнить после финализации (депозиты/escrow/стейки).
+
+**ИНЦИДЕНТ did=3 (0x4E60) ЗАКРЫТ 14.12.** resolveDispute(3) tx
+0xe14f7b5136e5700cfa7014c1b829619b587e507be3ce4b8d63f486be3f55275f →
+CANCELLED (жюри не явилось, openDisputeCount=0): burnedEth 1.505 ETH =
+1.5 (стейки J1-3, операторская ошибка коммитов от 11.12) + 0.005 (winnerHalf);
+автору unallocated 0.002 → pendingWithdrawals 0.022 (0.02 депозит wid=1 +
+0.002), withdraw() tx 0x992257aaca…92880. lockedStakes=0, juryPoolSize=0.
+**0x4E60 → АРХИВ** (споров нет, пул пуст; REP не выводится — per-registry).
 
 ### 3c-архив: СЕССИЯ 10.12 ВЕЧЕР — находка (впоследствии опровергнута)
 
