@@ -281,12 +281,20 @@ block.timestamp + 2d, а не в openDispute):**
   J2 0x1b9ab1fb…548b31, J3 0xd8cfbaf9…9fcf6d8a. On-chain: votesForAuthor=3,
   votesForValidator=0, status=OPEN. Соли совпали с коммитами —
   детерминированная схема (keccak(pk ‖ did)) работает.
-- 15.12 после ~15:29 UTC (revealDeadline 1797348540): resolveDispute(0) —
-  3-0 → RESOLVED_PENDING_APPEAL, loser = 0x8dbF; апелляцию не подаём.
-- ~17.12 (APPEAL_WINDOW 2 дня от resolve): finalizeDispute(0) → escrow 1 WORK
-  автору, выплаты жюри, разблокировка стейков; затем withdraw()/withdrawToken()
-  у получателей, leaveJuror ×3 опционально.
-- Solvency-сверку выполнить после финализации (депозиты/escrow/стейки).
+**did=0 (0xe75Db) — RESOLVE ИСПОЛНЕН 15.12** (tx 0xafb962ea2eaa4d77d569ad1cc3e
+f39ffd948c945c4416cfb45f4c72793e10392, после revealDeadline): 3-0 за автора →
+status=RESOLVED_PENDING_APPEAL (2), round=0, winner=0x3963 (автор), loser=
+0x8dbF, appealDeadline=1797521508 (~17.12 14:51 UTC). Расклад сошёлся с
+SECURITY.md S-3 «вариант D» до wei: winnerAccrued=7000000000000001
+(winnerHalf 0.005 + procCut/2 0.002 + dust 1 wei), казне 0.002 (procCut/2),
+жюри по 1/3 jurorPool (333333333333333), burnedEth=0, lockedStakes=0.
+Solvency: balance 1.511 ETH = 1.5 стейки (jurorStake, готовы leave) +
+0.004 pending + 0.007 winnerAccrued; инвариант ✓.
+- ~17.12 (после appealDeadline): НЕ апеллируем → `finalizeDispute(0)` →
+  escrow 1 WORK автору (pendingTokenWithdrawals → withdrawToken),
+  winnerAccrued победителю, rep начисление; затем withdraw()/withdrawToken()
+  у получателей; leaveJuror ×3 опционально (стейки свободны).
+- Solvency-сверка финальная после finalize (депозиты/escrow/стейки).
 
 **PS-УРОК 14.12 (PowerShell):** переменные регистронезависимы — `foreach
 ($n in …)` ЗАТЕНЯЕТ `$N` (адрес реестра): внутри цикла cast получает
