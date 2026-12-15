@@ -10,6 +10,8 @@
 - Контракты: `src/WorkRegistryV6.sol` (продуктовое имя V7),
   `src/SeedVRFRegistry.sol` (наследник с Chainlink VRF v2.5, для mainnet),
   `src/WorkToken.sol`
+- Архивные деплои: `0x755f709d…36528` — V6.10.1, **АРХИВ** (owner EOA,
+  не используется, 15.12.2026); `0x50121a8d…dAC3` — V6.11, virgin/архив.
 - Тесты: `test/WorkRegistryV6.t.sol`, `test/invariant/WorkRegistryInvariants.t.sol`
 - Инструменты: Foundry (unit / fuzz / invariant), Slither, ручной review
 - Смежные документы: `audit/false-positives.md`

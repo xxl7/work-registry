@@ -410,6 +410,30 @@ CANCELLED (жюри не явилось, openDisputeCount=0): burnedEth 1.505 ET
   (0.5 ETH × 3 — JUROR-кошельки не пополнены, ~0.01-0.06 ETH) → becomeJuror
   ×3 → спор → ensureVrfSeed → исполнение Chainlink → жюри → голоса.
 
+### 3d. АРХИВ V6.10.1 — реестр 0x755f709d780c37B7A72ab1aD40be2BF82bf36528 (15.12)
+
+**РЕШЕНИЕ 15.12: 0x755f → АРХИВ, ownership на Safe НЕ переводим** (owner = EOA
+0x5735, остаётся так — архив). Причина: это V6.10.1 (runtime 21 350 B, без
+VRF и без паузы) — главный реестр теперь **0xe75Db (SeedVRFRegistry,
+owner = Safe 0x4C6E… 2-of-3)**. Запланированный Safe `0x4C8E76a5…354a` НЕ
+развёрнут (код 0 B) — и не нужен: реальный Safe `0x4C6E…` уже владеет
+VRF-реестрами. **НЕ ИСПОЛЬЗОВАТЬ ДЛЯ НОВЫХ ТЕСТОВ.**
+
+Состояние на момент архивации (проверено 15.12): disputeCount=2 (оба
+CANCELLED, инициатор 0x5735), wid=0 APPROVED_PENDING, juryPoolSize=3,
+burnedEth=0, totalPendingEth=0.021, totalTokenObligations=1 WORK.
+
+**Гигиена ИСПОЛНЕНА 15.12 (реестр пуст):**
+- `finalizeWork(0)` tx 0xec821f88… → эскроу 1 WORK в pendingTokenWithdrawals
+  автора 0.5735;
+- `withdraw()` tx 0x3b1dea72… → 0.021 ETH автору;
+- `withdrawToken()` tx 0x7af20291… → 1 WORK автору;
+- `leaveJuror` ×3 (0x8dbF tx 0xb661e3e3…, 0x3963 tx 0x7216f654…, 0x5735 tx
+  0xe81fc7a9…) — пул = 0, стейки по 0.5 ETH возвращены каждому;
+- `withdraw()` ×3 (0x843fed5a…, 0x0f88e122…, 0xe2c64639…) — стейки выведены.
+ФИНАЛ: balance = 0 wei, totalPendingEth = 0, totalTokenObligations = 0,
+token balance = 0, pool = 0. Реестр девствен.
+
 ### 4. Решение по UUPS-прокси — РЕШЕНО 2026-12-04: вариант A (без прокси)
 
 Для mainnet v1 — чистый деплой, UUPS отложен до реальной потребности.
