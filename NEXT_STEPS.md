@@ -290,11 +290,31 @@ SECURITY.md S-3 «вариант D» до wei: winnerAccrued=7000000000000001
 жюри по 1/3 jurorPool (333333333333333), burnedEth=0, lockedStakes=0.
 Solvency: balance 1.511 ETH = 1.5 стейки (jurorStake, готовы leave) +
 0.004 pending + 0.007 winnerAccrued; инвариант ✓.
-- ~17.12 (после appealDeadline): НЕ апеллируем → `finalizeDispute(0)` →
-  escrow 1 WORK автору (pendingTokenWithdrawals → withdrawToken),
-  winnerAccrued победителю, rep начисление; затем withdraw()/withdrawToken()
-  у получателей; leaveJuror ×3 опционально (стейки свободны).
-- Solvency-сверка финальная после finalize (депозиты/escrow/стейки).
+**ПОЛНЫЙ VRF-СМОУК ЗАВЕРШЁН 17.12 (0xe75Db, did=0).** Финализация: tx
+0xced53ca8…0bd82 (через 24 с после appealDeadline 1797521508): 3-0 →
+status=RESOLVED_AUTHOR (терминально), winner=автор 0x3963, loser=0x8dbF.
+Расклад (сошёлся с SECURITY.md S-3 до wei):
+- автор: 0.98 WORK (награда 1 − fee 2% из эскроу pid=0) + 0.008 ETH
+  (депозит 0.001 + winnerAccrued 0.007000000000000001); rep 230 (200 грант
+  + 30 approval);
+- валидатор 0x8dbF: rep 200 → 100 (слэш вдвое, _slashHalf — поражение по
+  REJECTED); fee-выплаты не получает;
+- казна (Safe): fee 0.02 WORK + procCut/2 0.002 ETH;
+- жюри: по 1/3 jurorPool (0.000333… ETH), стейки разблокированы ещё на resolve;
+- burnedEth = 0, lockedStakes = 0, openDisputeCount = 0; wid=0 → APPROVED
+  (deposit 0, escrow 0, validatorOf сохранён).
+Выплаты EOA получены (автор tx 0x9d1c7cb5…/0x1030cd50…, J1/J2/J3
+0x9d3fde9f…/0xb08e5c7a…/0xd7bcf51c…). ФИНАЛЬНАЯ SOLVENCY: balance 1.502 ETH
+= 1.5 стейки + 0.002 (fee Safe); WORK balance 0.02 = totalTokenObligations
+0.02 (fee Safe). Всё сходится без остатка.
+
+**ОСТАЛОСЬ (гигиена, не блокирует):**
+- вывод fee из Safe: 0.02 WORK + 0.002 ETH (pendingWithdrawals/TokenWithdrawals
+  реестра на адрес Safe) — нужен Safe-скрипт (execTransaction к withdraw()/
+  withdrawToken() от имени Safe), аналог SafeExecuteRepGrants;
+- опционально leaveJuror ×3 на 0xe75Db (стейки J1-3 1.5 ETH вернутся);
+- гигиена VRF-подписки: после выбора финального реестра убрать consumer
+  0x4E60 (removeConsumer) и лишний native-баланс.
 
 **PS-УРОК 14.12 (PowerShell):** переменные регистронезависимы — `foreach
 ($n in …)` ЗАТЕНЯЕТ `$N` (адрес реестра): внутри цикла cast получает
