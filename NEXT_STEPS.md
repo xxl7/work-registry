@@ -314,9 +314,12 @@ status=RESOLVED_AUTHOR (терминально), winner=автор 0x3963, loser
   После: pendingWithdrawals(Safe)=0, pendingTokenWithdrawals(Safe)=0,
   totalPendingEth=0, totalTokenObligations=0; реестр: ETH 1.5 (только стейки
   J1-3), WORK 0; Safe получил 0.002 ETH + 0.02 WORK.
-- опционально leaveJuror ×3 на 0xe75Db (стейки J1-3 1.5 ETH вернутся);
-- гигиена VRF-подписки: после выбора финального реестра убрать consumer
-  0x4E60 (removeConsumer) и лишний native-баланс.
+- ✅ leaveJuror ×3 на 0xe75Db — сделано 20.12: J1 0x2968a2ea…, J2 0x0c3412f0…,
+  J3 0x7aab07bb… → пул 0; стейки в pending (pull) → withdraw ×3 (0x99f55a02…,
+  0xe1274210…, 0x7ad1760c…) → реестр: balance=0 wei, totalPendingEth=0.
+  Полностью пуст: ETH 0, WORK 0, споров 0, пула нет, обязательств нет.
+- гигиена VRF-подписки: убрать consumer 0x4E60 (removeConsumer от
+  владельца подписки 0x5735) и лишний native-баланс — последний пункт.
 
 **PS-УРОК 14.12 (PowerShell):** переменные регистронезависимы — `foreach
 ($n in …)` ЗАТЕНЯЕТ `$N` (адрес реестра): внутри цикла cast получает
