@@ -308,18 +308,16 @@ status=RESOLVED_AUTHOR (терминально), winner=автор 0x3963, loser
 = 1.5 стейки + 0.002 (fee Safe); WORK balance 0.02 = totalTokenObligations
 0.02 (fee Safe). Всё сходится без остатка.
 
-**ОСТАЛОСЬ (гигиена, не блокирует):**
-- ✅ Вывод fee из Safe — сделано 20.12: script/SafeWithdrawFees.s.sol (2
-  Safe-tx: withdraw() + withdrawToken(), подписи 0x3963+0x5735, nonce 18→20).
-  После: pendingWithdrawals(Safe)=0, pendingTokenWithdrawals(Safe)=0,
-  totalPendingEth=0, totalTokenObligations=0; реестр: ETH 1.5 (только стейки
-  J1-3), WORK 0; Safe получил 0.002 ETH + 0.02 WORK.
+**ГИГИЕНА ЗАВЕРШЕНА 20.12 — смоук-кампания V6.12 закрыта полностью.**
 - ✅ leaveJuror ×3 на 0xe75Db — сделано 20.12: J1 0x2968a2ea…, J2 0x0c3412f0…,
   J3 0x7aab07bb… → пул 0; стейки в pending (pull) → withdraw ×3 (0x99f55a02…,
   0xe1274210…, 0x7ad1760c…) → реестр: balance=0 wei, totalPendingEth=0.
   Полностью пуст: ETH 0, WORK 0, споров 0, пула нет, обязательств нет.
-- гигиена VRF-подписки: убрать consumer 0x4E60 (removeConsumer от
-  владельца подписки 0x5735) и лишний native-баланс — последний пункт.
+- ✅ VRF-подписка 20.12: removeConsumer(0x4E60) tx 0x593d59cd…88e8ca →
+  consumers = [0xe75Db] только. Баланс: 20 LINK + 0.19998 ETH native
+  (native ≥ 0.1 — оставлено для будущих запросов; частичный вывод native
+  возможен только через cancelSubscription — подписка нужна живой, НЕ делать).
+- Оставшееся по проекту: mainnet-гейты (аудит, Safe-процессы) — вне смоука.
 
 **PS-УРОК 14.12 (PowerShell):** переменные регистронезависимы — `foreach
 ($n in …)` ЗАТЕНЯЕТ `$N` (адрес реестра): внутри цикла cast получает
