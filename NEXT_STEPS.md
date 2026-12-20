@@ -309,9 +309,11 @@ status=RESOLVED_AUTHOR (терминально), winner=автор 0x3963, loser
 0.02 (fee Safe). Всё сходится без остатка.
 
 **ОСТАЛОСЬ (гигиена, не блокирует):**
-- вывод fee из Safe: 0.02 WORK + 0.002 ETH (pendingWithdrawals/TokenWithdrawals
-  реестра на адрес Safe) — нужен Safe-скрипт (execTransaction к withdraw()/
-  withdrawToken() от имени Safe), аналог SafeExecuteRepGrants;
+- ✅ Вывод fee из Safe — сделано 20.12: script/SafeWithdrawFees.s.sol (2
+  Safe-tx: withdraw() + withdrawToken(), подписи 0x3963+0x5735, nonce 18→20).
+  После: pendingWithdrawals(Safe)=0, pendingTokenWithdrawals(Safe)=0,
+  totalPendingEth=0, totalTokenObligations=0; реестр: ETH 1.5 (только стейки
+  J1-3), WORK 0; Safe получил 0.002 ETH + 0.02 WORK.
 - опционально leaveJuror ×3 на 0xe75Db (стейки J1-3 1.5 ETH вернутся);
 - гигиена VRF-подписки: после выбора финального реестра убрать consumer
   0x4E60 (removeConsumer) и лишний native-баланс.
