@@ -1,5 +1,11 @@
 # WorkRegistry
-https://giveth.io/project/workregistry-honest-tribution-validation-public-go
+## Live Demo & Giveth
+
+- **Live site:** https://work-registry.vhvstas.workers.dev/
+- **Giveth:** https://giveth.io/project/workregistry-honest-tribution-validation-public-go
+- **Repo:** https://github.com/xxl7/work-registry
+
+Support the public good on Giveth: https://giveth.io/project/workregistry-honest-tribution-validation-public-go
 **WorkRegistry — Public Good for honest contribution validation with Commit-Reveal and economic arbitration.**
 
 A permissionless on-chain registry where work is validated by independent validators and, on dispute, by a randomly selected jury — with escrowed rewards (no minting), commit-reveal voting, Chainlink VRF randomness, and an appeal ladder. Testnet-live on Ethereum Sepolia; mainnet gated behind an external audit.
